@@ -15,7 +15,7 @@ def all_tools() -> list[Tool]:
         ),
         Tool(
             name="send_file",
-            description="向指定在线客户端发送文件。需要客户端在线且文件路径在服务端可读。",
+            description="向指定在线客户端发送文件。需要客户端在线且文件路径在服务端可读。可指定客户端上的目标目录。",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -26,6 +26,10 @@ def all_tools() -> list[Tool]:
                     "file_path": {
                         "type": "string",
                         "description": "服务端上文件的绝对路径",
+                    },
+                    "destination_path": {
+                        "type": "string",
+                        "description": "客户端上的目标路径（目录或完整路径，可选）。不指定则保存到默认目录 ~/kaya-transfer/YYYY-MM/",
                     },
                 },
                 "required": ["client_id", "file_path"],

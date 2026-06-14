@@ -11,6 +11,7 @@ pub(crate) enum ClientboundMessage {
         file_id: String,
         name: String,
         size: u64,
+        destination_dir: Option<String>,
     },
     FileEnd {
         file_id: String,
@@ -67,6 +68,7 @@ impl ClientboundMessage {
                     .unwrap_or("unknown")
                     .to_string(),
                 size: value.get("size").and_then(Value::as_u64).unwrap_or(0),
+                destination_dir: optional_string(&value, "destination_dir"),
             },
             "file_end" => Self::FileEnd {
                 file_id: string_or_default(&value, "file_id"),
@@ -148,6 +150,25 @@ mod tests {
                 file_id: "f_1".to_string(),
                 name: "a.png".to_string(),
                 size: 42,
+                destination_dir: None,
+            },
+        );
+    }
+
+    #[test]
+    fn parses_file_meta_with_destination_dir() {
+        let message = ClientboundMessage::parse_text(
+            r#"{"type":"file_meta","file_id":"f_2","name":"doc.pdf","size":1024,"destination_dir":"~/Desktop"}"#,
+        )
+        .expect("file_meta with destination_dir should parse");
+
+        assert_eq!(
+            message,
+            ClientboundMessage::FileMeta {
+                file_id: "f_2".to_string(),
+                name: "doc.pdf".to_string(),
+                size: 1024,
+                destination_dir: Some("~/Desktop".to_string()),
             },
         );
     }

@@ -16,8 +16,18 @@ pub struct FileReceive {
 }
 
 impl FileReceive {
-    pub fn new(file_id: String, name: String, size: u64) -> Result<Self, String> {
-        let dir = date_dir();
+    /// 创建一个文件接收状态。
+    ///
+    /// `destination_dir` 可选，指定客户端上的保存目录。
+    /// 不指定则使用默认 `~/kaya-transfer/YYYY-MM/`。
+    pub fn new(
+        file_id: String,
+        name: String,
+        size: u64,
+        destination_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let dir = destination_dir.unwrap_or_else(date_dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建目标目录: {}", e))?;
         let safe_name = safe_received_filename(&name);
         let final_path = unique_file_path(&dir, &safe_name);
         let temp_path = dir.join(format!(
@@ -165,7 +175,7 @@ mod tests {
         let home = isolated_home("kaya-file-receive-stream");
         std::env::set_var("HOME", &home);
         std::env::set_var("USERPROFILE", &home);
-        let mut receive = FileReceive::new("f_1".into(), "stream.txt".into(), 8).unwrap();
+        let mut receive = FileReceive::new("f_1".into(), "stream.txt".into(), 8, None).unwrap();
 
         receive.append_data(b"abc".to_vec()).unwrap();
         receive.append_data(b"defgh".to_vec()).unwrap();
@@ -185,7 +195,7 @@ mod tests {
         std::env::set_var("HOME", &home);
         std::env::set_var("USERPROFILE", &home);
 
-        let fr = FileReceive::new("f_abc".into(), "test.png".into(), 1024).unwrap();
+        let fr = FileReceive::new("f_abc".into(), "test.png".into(), 1024, None).unwrap();
         assert_eq!(fr.file_id, "f_abc");
         assert_eq!(fr.name, "test.png");
         assert_eq!(fr.size, 1024);
@@ -200,7 +210,7 @@ mod tests {
         std::env::set_var("HOME", &home);
         std::env::set_var("USERPROFILE", &home);
 
-        let mut fr = FileReceive::new("f_abc".into(), "test.bin".into(), 6).unwrap();
+        let mut fr = FileReceive::new("f_abc".into(), "test.bin".into(), 6, None).unwrap();
         fr.append_data(vec![1, 2, 3]).unwrap();
         assert_eq!(fr.bytes_received(), 3);
         fr.append_data(vec![4, 5, 6]).unwrap();
@@ -216,7 +226,7 @@ mod tests {
         std::env::set_var("HOME", &home);
         std::env::set_var("USERPROFILE", &home);
 
-        let mut fr = FileReceive::new("f_empty".into(), "empty.bin".into(), 0).unwrap();
+        let mut fr = FileReceive::new("f_empty".into(), "empty.bin".into(), 0, None).unwrap();
         assert_eq!(fr.bytes_received(), 0);
         fr.append_data(vec![]).unwrap();
         assert_eq!(fr.bytes_received(), 0);

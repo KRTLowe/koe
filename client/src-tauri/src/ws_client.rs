@@ -10,6 +10,60 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use url::Url;
 
+/// 在文件接收时校验目标目录是否在 allowed_write_paths 内。
+/// 通过 `~` 展开 + 前缀匹配，不做 canonicalize（目录可能还不存在）。
+fn resolve_destination_dir(
+    raw: &str,
+    allowed_write_paths: &[String],
+) -> Result<PathBuf, String> {
+    // 展开 ~
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        let home = home_dir().ok_or_else(|| "HOME/USERPROFILE 未设置".to_string())?;
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+
+    if !expanded.is_absolute() {
+        return Err("目标路径必须提供绝对路径或使用 ~/ 前缀".to_string());
+    }
+
+    let allowed: Vec<PathBuf> = allowed_write_paths
+        .iter()
+        .map(|s| {
+            if let Some(rest) = s.strip_prefix("~/") {
+                home_dir().unwrap_or_default().join(rest)
+            } else {
+                PathBuf::from(s)
+            }
+        })
+        .collect();
+
+    let in_whitelist = allowed.iter().any(|d| expanded.starts_with(d));
+    if !in_whitelist {
+        return Err(format!(
+            "目标目录不在允许的写入范围内。允许的目录: {}",
+            allowed_write_paths.join(", "),
+        ));
+    }
+
+    Ok(expanded)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("USERPROFILE")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var("HOME").ok().map(PathBuf::from)
+    }
+}
+
 /// 前端上传请求，通过 Tauri IPC 发送到 ws_client 任务。
 #[derive(Debug)]
 pub struct UploadRequest {
@@ -551,9 +605,25 @@ pub async fn run_client(
                                         }
                                     }
                                     ClientboundMessage::Pong => {} // 心跳响应
-                                    ClientboundMessage::FileMeta { file_id, name, size } => {
-                                        log::info!("[WSClient] file_meta: id={} name={} size={}", file_id, name, size);
-                                        match file_handler::FileReceive::new(file_id.clone(), name.clone(), size) {
+                                    ClientboundMessage::FileMeta { file_id, name, size, destination_dir } => {
+                                        log::info!("[WSClient] file_meta: id={} name={} size={} destination_dir={:?}", file_id, name, size, destination_dir);
+                                        // 如果服务端指定了目标目录，先校验路径是否在允许写入范围内
+                                        if let Some(ref dir) = destination_dir {
+                                            if let Err(e) = resolve_destination_dir(dir, &config.allowed_write_paths) {
+                                                log::warn!("[WSClient] destination_dir rejected: {}", e);
+                                                let _ = write.send(Message::Text(serde_json::json!({
+                                                    "type": "file_ack",
+                                                    "file_id": file_id,
+                                                    "status": "error",
+                                                    "error": e,
+                                                }).to_string().into())).await;
+                                                continue;
+                                            }
+                                        }
+                                        let custom_dir = destination_dir.as_ref().and_then(|dir| {
+                                            resolve_destination_dir(dir, &config.allowed_write_paths).ok()
+                                        });
+                                        match file_handler::FileReceive::new(file_id.clone(), name.clone(), size, custom_dir) {
                                             Ok(state) => {
                                                 file_receive_state = Some(state);
                                             }

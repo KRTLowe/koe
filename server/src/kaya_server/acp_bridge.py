@@ -3,7 +3,6 @@ import asyncio
 import json
 import logging
 import os
-import time
 import uuid
 from urllib import request, error
 
@@ -11,7 +10,6 @@ logger = logging.getLogger("acp_bridge")
 OPENCODE_BIN = os.environ.get("OPENCODE_BIN", "/root/.opencode/bin/opencode")
 SERVE_PORT = 4097
 SERVE_BASE = f"http://127.0.0.1:{SERVE_PORT}"
-RESPONSE_TIMEOUT = 300
 CWD = "/kaya/tmp_workplace/kaya-beam"
 
 
@@ -23,9 +21,14 @@ def _api(method: str, path: str, body: dict | None = None, timeout: int = 180) -
     req.add_header("X-OpenCode-Directory", CWD)
     try:
         with request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
+            body = r.read()
+            if not body:
+                return {}
+            return json.loads(body)
     except error.HTTPError as e:
         return {"error": e.code, "body": e.read().decode(errors="replace")[:200]}
+    except json.JSONDecodeError:
+        return {}
 
 
 async def start_acp_bridge(port: int = 8765) -> None:
@@ -69,9 +72,11 @@ async def start_acp_bridge(port: int = 8765) -> None:
 
         watch_task = asyncio.create_task(_watch_proc())
 
-        # sessionId → list[(ws, req_id, wd)]
+        # sessionId → list[(ws, req_id)]
         # 一个 session 可能同时有多个 prompt 在排队，按 req_id 分发最终响应
         _sessions: dict[str, list] = {}
+        # 记录 reasoning part 的 ID，delta 据此分叉到 agent_thought_chunk
+        _reasoning_parts: set[str] = set()
 
         # ── SSE reader ──
 
@@ -80,7 +85,9 @@ async def start_acp_bridge(port: int = 8765) -> None:
             backoff = 1
             while True:
                 try:
-                    async with aiohttp.ClientSession() as session:
+                    async with aiohttp.ClientSession(
+                        timeout=aiohttp.ClientTimeout(total=None, sock_read=None),
+                    ) as session:
                         async with session.get(
                             f"{SERVE_BASE}/global/event",
                             headers={"X-OpenCode-Directory": CWD},
@@ -137,37 +144,53 @@ async def start_acp_bridge(port: int = 8765) -> None:
 
             etype = payload.get("type", "")
 
+            # 跟踪 part 类型，用于区分 thinking delta 和 text delta
+            if etype == "message.part.updated":
+                part = props.get("part", {})
+                part_type = part.get("type", "")
+                part_id = part.get("id", "")
+                if part_type == "reasoning":
+                    _reasoning_parts.add(part_id)
+                elif part_type in ("text", "step-finish"):
+                    _reasoning_parts.discard(part_id)
+
             if etype == "message.part.delta":
                 delta = props.get("delta", "")
-                if delta:
-                    for ws, req_id, wd in _sessions[sid][:]:
-                        try:
-                            await ws.send(json.dumps({
-                                "jsonrpc": "2.0",
-                                "method": "session/update",
-                                "params": {
-                                    "sessionId": sid,
-                                    "update": {
-                                        "sessionUpdate": "agent_message_chunk",
-                                        "content": {"type": "text", "text": delta},
-                                    },
-                                },
-                            }))
-                        except Exception:
-                            _sessions[sid] = [(w, r, d) for w, r, d in _sessions[sid] if w is not ws]
+                if not delta or not _sessions.get(sid):
+                    return
+                ws, req_id = _sessions[sid][0]
+                part_id = props.get("partID", "")
+                is_thinking = part_id in _reasoning_parts
+                update_type = "agent_thought_chunk" if is_thinking else "agent_message_chunk"
+                try:
+                    await ws.send(json.dumps({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": update_type,
+                                "content": {"type": "text", "text": delta},
+                            },
+                        },
+                    }))
+                except Exception:
+                    _sessions[sid].pop(0)
 
             elif etype == "session.idle":
-                clients = _sessions.pop(sid, [])
-                for ws, req_id, wd in clients:
-                    try:
-                        wd["pending"] = False
-                        await ws.send(json.dumps({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {"stopReason": "end_turn"},
-                        }))
-                    except Exception:
-                        pass
+                if not _sessions.get(sid):
+                    return
+                ws, req_id = _sessions[sid].pop(0)
+                if not _sessions[sid]:
+                    del _sessions[sid]
+                try:
+                    await ws.send(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"stopReason": "end_turn"},
+                    }))
+                except Exception:
+                    pass
 
         sse_task = asyncio.create_task(_sse_reader())
 
@@ -179,26 +202,6 @@ async def start_acp_bridge(port: int = 8765) -> None:
             await ws.send(json.dumps({"type": "connected", "clientId": cid}))
 
             session_id: str | None = None
-            wd = {"pending": False, "last_write": 0.0}
-            watchdog_task = None
-
-            async def _response_watchdog():
-                try:
-                    while True:
-                        await asyncio.sleep(60)
-                        if proc.returncode is not None:
-                            return
-                        if wd["pending"] and (time.monotonic() - wd["last_write"] > RESPONSE_TIMEOUT):
-                            logger.warning("ACP client %s: no response for %ds", cid, RESPONSE_TIMEOUT)
-                            try:
-                                await ws.close()
-                            except Exception:
-                                pass
-                            return
-                except asyncio.CancelledError:
-                    pass
-
-            watchdog_task = asyncio.create_task(_response_watchdog())
 
             try:
                 async for raw in ws:
@@ -266,10 +269,7 @@ async def start_acp_bridge(port: int = 8765) -> None:
                                 parts.append({"type": "text", "text": item["text"]})
 
                         # 加入等待队列
-                        _sessions.setdefault(session_id, []).append((ws, req_id, wd))
-
-                        wd["last_write"] = time.monotonic()
-                        wd["pending"] = True
+                        _sessions.setdefault(session_id, []).append((ws, req_id))
 
                         # 异步发送（立即返回）
                         await asyncio.to_thread(
@@ -308,11 +308,9 @@ async def start_acp_bridge(port: int = 8765) -> None:
             except Exception:
                 pass
             finally:
-                if watchdog_task:
-                    watchdog_task.cancel()
                 # 清理该客户端相关的等待队列
                 for sid in list(_sessions):
-                    _sessions[sid] = [(w, r, d) for w, r, d in _sessions[sid] if w is not ws]
+                    _sessions[sid] = [(w, r) for w, r in _sessions[sid] if w is not ws]
                     if not _sessions[sid]:
                         del _sessions[sid]
                 logger.info("ACP client disconnected: %s", cid)

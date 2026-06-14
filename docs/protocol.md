@@ -62,12 +62,17 @@ WebSocket（ws://），默认端口 9765。
 {"type": "file_meta", "file_id": "f_abc123", "name": "screenshot.png", "size": 1048576}
 ```
 
+```json
+{"type": "file_meta", "file_id": "f_abc123", "name": "doc.pdf", "size": 4096, "destination_dir": "~/Desktop"}
+```
+
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `type` | string | 固定为 `"file_meta"` |
 | `file_id` | string | 服务端生成的文件传输 ID（如 `f_abc123`） |
 | `name` | string | 文件名（不包含路径） |
 | `size` | integer | 文件大小（字节） |
+| `destination_dir` | string (可选) | 客户端上的目标保存目录。不指定则由客户端决定默认位置（`~/kaya-transfer/YYYY-MM/`） |
 
 ### 第 2 帧：文件内容（二进制帧）
 

@@ -205,7 +205,7 @@ fn show_file_ctx_menu(app: tauri::AppHandle, window: tauri::Window, path: String
         let item = tauri::menu::MenuItemBuilder::with_id("reveal", "打开所在文件夹")
             .build(&app)
             .map_err(|e| format!("创建菜单项失败: {}", e))?;
-        let menu = tauri::menu::SubmenuBuilder::new(&app, "")
+        let menu = tauri::menu::MenuBuilder::new(&app)
             .item(&item)
             .build()
             .map_err(|e| format!("创建菜单失败: {}", e))?;

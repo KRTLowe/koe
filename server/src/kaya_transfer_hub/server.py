@@ -70,6 +70,7 @@ class MCPServer:
     async def _handle_send_file(self, args: dict) -> list[TextContent]:
         client_id = args["client_id"]
         file_path = args["file_path"]
+        destination_path = args.get("destination_path")
 
         if not self.cm.is_online(client_id):
             return [TextContent(
@@ -77,7 +78,7 @@ class MCPServer:
                 text=f"客户端 `{client_id}` 当前离线，无法发送文件。请先确认客户端在线。",
             )]
 
-        result = await self.ws_handler.send_file_to_client(client_id, file_path)
+        result = await self.ws_handler.send_file_to_client(client_id, file_path, destination_path)
 
         if result.get("ok"):
             return [TextContent(

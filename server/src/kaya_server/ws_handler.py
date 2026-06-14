@@ -393,8 +393,12 @@ class WebSocketHandler:
             logger.error("Failed to send tool call to %s: %s", client_id, e)
             return False
 
-    async def send_file_to_client(self, client_id: str, file_path: str) -> dict:
-        """被 MCP tool 调用，向客户端推送文件。"""
+    async def send_file_to_client(self, client_id: str, file_path: str, destination_path: str | None = None) -> dict:
+        """被 MCP tool 调用，向客户端推送文件。
+
+        destination_path 为可选的目标路径（客户端上的目录或完整路径），
+        不指定时由客户端决定默认保存位置。
+        """
         ws = self.cm.get_connection(client_id)
         if ws is None:
             return {"ok": False, "error": f"Client {client_id} is offline"}
@@ -425,12 +429,15 @@ class WebSocketHandler:
                 file_size = st_size
                 hasher = hashlib.sha256()
 
-                meta = json.dumps({
+                meta_dict = {
                     "type": "file_meta",
                     "file_id": file_id,
                     "name": file_name,
                     "size": file_size,
-                })
+                }
+                if destination_path:
+                    meta_dict["destination_dir"] = destination_path
+                meta = json.dumps(meta_dict)
                 await ws.send(meta)
 
                 while True:

@@ -397,19 +397,16 @@ pub async fn run_acp_client(
                             } else if text == "__new_session__" {
                                 let new_id = next_id;
                                 next_id += 1;
-                                let mut params = serde_json::json!({
-                                    "title": "kaya-beam chat",
-                                    "cwd": acp_cwd,
-                                    "mcpServers": mcp_server_config()
-                                });
-                                if let Some(ref sid) = session_id {
-                                    params["sessionId"] = serde_json::json!(sid);
-                                }
+                                // 不传旧 sessionId，bridge 会创建全新会话（不用 reload）
                                 let req = serde_json::json!({
                                     "jsonrpc": "2.0",
                                     "id": new_id,
                                     "method": "session/new",
-                                    "params": params
+                                    "params": {
+                                        "title": "kaya-beam chat",
+                                        "cwd": acp_cwd,
+                                        "mcpServers": mcp_server_config()
+                                    }
                                 });
                                 ws_send!(format!("{}\n", req.to_string()));
                             } else if let Some(ref sid) = session_id {

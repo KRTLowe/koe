@@ -55,6 +55,8 @@ pub(crate) fn start_acp_client(
                 }
                 AcpEvent::ThinkChunk => {
                     let state = handle.state::<AppState>();
+                    // 重置 debounce 定时器，避免 thinking 期间 debounce 触发导致气泡去重出错
+                    *state.debounce_last.lock().unwrap() = Instant::now();
                     let mut label = state.thinking_bubble_label.lock().unwrap();
                     if label.is_none() {
                         // 创建 thinking 气泡，BubblePage 检测到 __THINKING__ 会显示 spinner + "卡雅思考中"

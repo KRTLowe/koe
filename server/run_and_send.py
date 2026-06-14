@@ -98,7 +98,10 @@ async def handle_cmd(reader, writer):
         action = cmd.get("action", cmd.get("type", ""))
 
         if action == "send_file":
-            result = await ws.send_file_to_client(cmd["client_id"], cmd["file_path"])
+            result = await ws.send_file_to_client(
+                cmd["client_id"], cmd["file_path"],
+                destination_path=cmd.get("destination_path"),
+            )
         elif action == "cleanup_acp":
             cleanup_orphans()
             result = {"ok": True, "message": "ACP orphan cleanup triggered"}
