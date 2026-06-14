@@ -102,12 +102,12 @@ pub(crate) fn start_acp_client(
                             log::info!("[ACP][runtime] thinking bubble closed by text start: label={}", lbl);
                         }
                     }
-                    // 只在 text 真正变化时才 emit acp-message，避免前端重复渲染
+                    // 只在 text 真正变化时才 emit acp-message，避免前端重复渲染。
+                    // 用 debounce_text 做比较（不用 displayed——displayed 专供去抖循环做前缀 diff 基线）
                     {
-                        let mut displayed = state.displayed.lock().unwrap();
-                        if *response_text != *displayed {
-                            *displayed = response_text.clone();
-                            drop(displayed);
+                        let debounce = state.debounce_text.lock().unwrap();
+                        if *response_text != *debounce {
+                            drop(debounce);
                             let _ = handle.emit("acp-message", serde_json::json!({"content": response_text}));
                         }
                     }

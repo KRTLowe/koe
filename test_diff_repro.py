@@ -1,108 +1,129 @@
 #!/usr/bin/env python3
 """
-复刻客户端前缀 diff 的 bug：逐 chunk 模拟 StreamChunk + 去抖冲刷两条路径，
-观察每次去抖后气泡内容是否包含了重复前缀。
+复刻客户端前缀 diff 的 bug + 修复验证。
+
+对比 "修前"（StreamChunk 写 displayed）和 "修后"（StreamChunk 不再写 displayed）两版逻辑，
+看去抖冲刷产出的气泡是否包含重复前缀。
 """
 
-import time
+import itertools
 
-# ── 状态（对应 AppState） ──
-displayed = ""          # state.displayed — 既是 StreamChunk 的 emit 防重标记，也是去抖的 diff 基线
-debounce_text = ""      # state.debounce_text — 累积的最新 response_text
-debounce_last = 0.0     # state.debounce_last — 最后一次 chunk 时间
-bubbles: list[str] = [] # 产出的气泡内容
+# ── 修前版本 ──
+class BuggyState:
+    """修前：StreamChunk 写 displayed，和去抖循环冲突。"""
+    def __init__(self):
+        self.displayed = ""
+        self.debounce_text = ""
+        self.bubbles: list[str] = []
 
+    def on_stream_chunk(self, response_text: str):
+        # StreamChunk 更新 displayed（line 107-109）
+        if response_text != self.displayed:
+            self.displayed = response_text  # 推平
+        self.debounce_text = response_text
 
-def on_stream_chunk(response_text: str, now: float):
-    """复刻 acp_runtime.rs StreamChunk handler (lines 105-116)"""
-    global displayed, debounce_text, debounce_last
+    def debounce_tick(self):
+        if not self.debounce_text:
+            return
+        chunk = self.debounce_text
+        self.debounce_text = ""
 
-    # ---- StreamChunk 的 displayed 更新（line 107-109） ----
-    # 仅在 text 真正变化时才 emit acp-message
-    if response_text != displayed:
-        displayed = response_text  # !!! 这里已经把 displayed 推到最新 !!!
-        # (emit acp-message — 模拟中不处理)
-        # print(f"  [StreamChunk] displayed 更新为 {response_text!r}")
+        old = self.displayed
+        new = chunk
 
-    # ---- 无条件的 debounce 状态更新（line 114-116） ----
-    debounce_text = response_text
-    debounce_last = now
-    # print(f"  [StreamChunk] debounce_text={response_text!r}")
+        if new.startswith(old) and len(new) > len(old):
+            remaining = new[len(old):].lstrip()
+        else:
+            remaining = new  # ← 永远落这里
 
+        self.displayed = new  # 写回
 
-def debounce_tick(now: float):
-    """复刻 lib.rs 后台 1.5s 去抖冲刷 (lines 858-914)"""
-    global displayed, debounce_text, bubbles
-
-    # 1.5s 去抖判断
-    if now - debounce_last <= 1.5:
-        return
-
-    if not debounce_text:
-        return
-
-    chunk_text = debounce_text
-    debounce_text = ""  # std::mem::take
-
-    new_display = chunk_text
-    old_display = displayed  # 从 AppState 读出
-
-    # 前缀 diff（line 880-884）
-    if new_display.startswith(old_display) and len(new_display) > len(old_display):
-        remaining = new_display[len(old_display):].lstrip()
-        diff_mode = "diff"
-    else:
-        remaining = new_display
-        diff_mode = "full"
-
-    # 更新 displayed（line 886）
-    displayed = new_display
-
-    # 分块创建气泡（简化：不分块，整段出一个）
-    if remaining:
-        bubbles.append(remaining)
-        print(f"  → 气泡产出 [{diff_mode}] remaining={remaining!r}")
-        print(f"    (displayed={displayed!r}, old_display={old_display!r})")
-    else:
-        print(f"  → 跳过（空 remaining）")
+        if remaining:
+            self.bubbles.append(remaining)
 
 
-def simulate():
-    global displayed, debounce_text, debounce_last, bubbles
+# ── 修后版本 ──
+class FixedState:
+    """修后：StreamChunk 不碰 displayed，用 debounce_text 做 dedup。"""
+    def __init__(self):
+        self.displayed = ""       # 仅由去抖循环写
+        self.debounce_text = ""   # acp-message dedup 的参考值
+        self.bubbles: list[str] = []
 
-    print("=== 模拟流式响应：逐 chunk 到达 ===\n")
+    def on_stream_chunk(self, response_text: str):
+        # StreamChunk: 只用 debounce_text 做 acp-message 去重，不碰 displayed
+        if response_text != self.debounce_text:
+            pass  # emit acp-message
+        self.debounce_text = response_text
 
-    # chunk 序列：模拟 ACP 桥流式回来的增量
-    chunks = ["He", "Hel", "Hello", "Hello ", "Hello wor", "Hello world", "Hello world!", "Hello world!\n\nThis is a test.", "Hello world!\n\nThis is a test.\n\nAnother paragraph."]
+    def debounce_tick(self):
+        if not self.debounce_text:
+            return
+        chunk = self.debounce_text
+        self.debounce_text = ""
 
-    t = 0.0
-    for i, chunk in enumerate(chunks):
-        print(f"\n--- Chunk {i+1}: {chunk!r} (t={t:.1f}s) ---")
+        old = self.displayed  # 上次气泡输出的完整文本
+        new = chunk
 
-        # 1) StreamChunk 处理
-        on_stream_chunk(chunk, t)
+        if new.startswith(old) and len(new) > len(old):
+            remaining = new[len(old):].lstrip()
+        else:
+            remaining = new  # 首次 / 完全不匹配时走这里
 
-        # 2) 模拟去抖 tick（每 chunk 后 tick 一次，t 推进 > 1.5s）
-        t += 2.0  # 模拟时间过了 2s，满足去抖条件
-        print(f"  [Tick at t={t:.1f}s] debounce_text={debounce_text!r}, displayed={displayed!r}")
-        debounce_tick(t)
+        self.displayed = new  # 更新基线
 
-    print(f"\n=== 气泡内容列表 ===")
-    for i, b in enumerate(bubbles):
+        if remaining:
+            self.bubbles.append(remaining)
+
+
+# ── 测试序列 ──
+CHUNKS = [
+    "Hello",
+    "Hello ",
+    "Hello wor",
+    "Hello world",
+    "Hello world!",
+    "Hello world!\n\nThis is a test.",
+    "Hello world!\n\nThis is a test.\n\nAnother paragraph.",
+]
+
+
+def run_simulation(state_cls, label: str):
+    s = state_cls()
+    for chunk in CHUNKS:
+        s.on_stream_chunk(chunk)
+        s.debounce_tick()
+
+    print(f"\n{'='*60}")
+    print(f"  {label}")
+    print(f"{'='*60}")
+    for i, b in enumerate(s.bubbles):
         print(f"  Bubble {i+1}: {b!r}")
 
-    print(f"\n=== 分析 ===")
-    if len(bubbles) > 1:
-        for i in range(1, len(bubbles)):
-            prev = bubbles[i-1]
-            curr = bubbles[i]
-            if prev in curr:
-                print(f"  ⚠️ Bubble {i+1} 包含 Bubble {i} 的内容 — 重复前缀!")
-            else:
-                print(f"  ✅ Bubble {i+1} 无重复")
-    else:
-        print(f"  ❓ 只有一个气泡，无法判断重复")
+    dupes = 0
+    for i in range(1, len(s.bubbles)):
+        if s.bubbles[i-1] in s.bubbles[i]:
+            dupes += 1
+            print(f"  ⚠️  Bubble {i+1} 包含 Bubble {i} 的内容 — 重复!")
+    if dupes == 0 and len(s.bubbles) > 0:
+        print(f"  ✅ 无重复前缀 — 前缀 diff 正确工作")
+    return s.bubbles
 
 
-if __name__ == "__main__":
-    simulate()
+print("测试序列（模拟流式响应的逐 chunk 到达）:")
+for i, c in enumerate(CHUNKS):
+    print(f"  chunk {i+1}: {c!r}")
+
+bug = run_simulation(BuggyState, "修前：StreamChunk 写 displayed")
+fix = run_simulation(FixedState, "修后：StreamChunk 不碰 displayed")
+
+print(f"\n{'='*60}")
+print(f"  结论")
+print(f"{'='*60}")
+if len(bug) == len(fix):
+    print(f"  两者气泡数量相同 ({len(bug)})")
+else:
+    print(f"  修前 {len(bug)} 个气泡 vs 修后 {len(fix)} 个气泡")
+
+print(f"  修前：{'重复! ' if any(bug[i-1] in bug[i] for i in range(1, len(bug))) else '干净'}")
+print(f"  修后：{'重复! ' if any(fix[i-1] in fix[i] for i in range(1, len(fix))) else '干净'}")
