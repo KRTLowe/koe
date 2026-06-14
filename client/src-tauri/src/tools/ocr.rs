@@ -190,8 +190,16 @@ fn system_proxy() -> Option<String> {
                             let proxy = line[pos + 1..].trim().to_string();
                             if !proxy.is_empty() && proxy != "直接连接" && proxy != "Direct" {
                                 return Some(proxy);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+
+    // 3. 没有代理
+    None
 }
 
 fn safe_preview(s: &str, max_bytes: usize) -> &str {
@@ -203,13 +211,6 @@ fn safe_preview(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
-}
-                }
-            }
-        }
-    }
-
-    None
 }
 
 /// 从 Hugging Face 下载文件，跳过已存在的。支持系统代理。

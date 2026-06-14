@@ -135,10 +135,7 @@ impl Tool for ScreenshotTool {
                     match final_img.write_to(&mut png_buf, ImageFormat::Png) {
                         Ok(_) => {
                             let png_data = png_buf.into_inner();
-                            let filename = format!(
-                                "screenshot_{}.png",
-                                chrono::Local::now().format("%Y%m%d_%H%M%S")
-                            );
+                            let filename = "screenshot.png".to_string();
                             log::info!(
                                 "[ScreenshotTool] PNG encoded: {} bytes, filename={}",
                                 png_data.len(),

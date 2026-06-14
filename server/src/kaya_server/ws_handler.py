@@ -323,6 +323,9 @@ class WebSocketHandler:
                     signal_name = data.get("name")
                     if signal_name and client_id:
                         self.signal_registry.clear(client_id, signal_name)
+                        if signal_name == "copilot_query":
+                            from kaya_server.signal_handlers import clear_copilot_context
+                            clear_copilot_context(client_id)
                         logger.info(f"Signal cleared: {signal_name} from {client_id}")
 
         except websockets.exceptions.ConnectionClosed:

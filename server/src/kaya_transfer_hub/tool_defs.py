@@ -129,4 +129,18 @@ def all_tools() -> list[Tool]:
                 "required": ["client_id", "signal_name"],
             },
         ),
+        Tool(
+            name="get_copilot_context",
+            description="获取 copilot 持续监测信号的完整上下文（任务目标、窗口信息、UIA 树等）。当你不确定当前任务目标或需要回顾工作流时调用。",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "client_id": {
+                        "type": "string",
+                        "description": "客户端 ID",
+                    },
+                },
+                "required": ["client_id"],
+            },
+        ),
     ]

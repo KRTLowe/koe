@@ -17,6 +17,7 @@ from kaya_server.ws_handler import WebSocketHandler
 from kaya_transfer_hub.tool_registry import ToolRegistry
 from kaya_server.signal_registry import SignalRegistry
 from kaya_server.signal_handlers import register_all as register_signal_handlers
+from kaya_server.signal_handlers import get_copilot_context, clear_copilot_context
 from kaya_server.constants import SOCKET_PATH
 from kaya_server.acp_bridge import start_acp_bridge
 
@@ -182,6 +183,21 @@ async def handle_cmd(reader, writer):
             active_signals = signal_registry.get_active(client_id) if signal_registry else []
             active = any(s.name == signal_name for s in active_signals)
             result = {"ok": True, "active": active}
+        elif action == "get_copilot_context":
+            client_id = cmd.get("client_id", "")
+            ctx = get_copilot_context(client_id)
+            if ctx:
+                lines = [f"🧑 **任务目标**: {ctx.get('question', '?')}"]
+                lines.append(f"⚡ **模式**: {ctx.get('mode', '?')}")
+                wr = ctx.get("window_rect", {})
+                if wr:
+                    lines.append(f"📐 **窗口坐标**: x={wr.get('x')} y={wr.get('y')} w={wr.get('width')} h={wr.get('height')}")
+                hwnd = ctx.get("window_hwnd", "")
+                if hwnd:
+                    lines.append(f"🪟 **HWND**: {hwnd}")
+                result = {"ok": True, "context": "\n".join(lines)}
+            else:
+                result = {"ok": True, "context": None}
         else:
             result = {"ok": False, "error": f"Unknown action: {action}"}
 

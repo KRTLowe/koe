@@ -397,11 +397,19 @@ pub async fn run_acp_client(
                             } else if text == "__new_session__" {
                                 let new_id = next_id;
                                 next_id += 1;
+                                let mut params = serde_json::json!({
+                                    "title": "kaya-beam chat",
+                                    "cwd": acp_cwd,
+                                    "mcpServers": mcp_server_config()
+                                });
+                                if let Some(ref sid) = session_id {
+                                    params["sessionId"] = serde_json::json!(sid);
+                                }
                                 let req = serde_json::json!({
                                     "jsonrpc": "2.0",
                                     "id": new_id,
                                     "method": "session/new",
-                                    "params": {"title": "kaya-beam chat", "cwd": acp_cwd, "mcpServers": mcp_server_config()}
+                                    "params": params
                                 });
                                 ws_send!(format!("{}\n", req.to_string()));
                             } else if let Some(ref sid) = session_id {
@@ -530,10 +538,25 @@ pub async fn run_acp_client(
                                         format!("ACP error: {} - {} (req id: {})", msg, detail, id)
                                     };
                                     let _ = event_tx.try_send(AcpEvent::Error(err_text));
-                                    // 如果是旧会话失效，清掉等用户 /session new
+                                    // 如果是旧会话失效，自动重建
                                     if msg.contains("Session not found") || msg.contains("sessionId") {
-                                        log::info!("[ACP] old session invalid, clearing session_id");
-                                        session_id = None;
+                                        log::info!("[ACP] old session invalid, auto-creating new session");
+                                        let old_sid = session_id.take();
+                                        let new_id = next_id; next_id += 1;
+                                        let mut params = serde_json::json!({
+                                            "title": "kaya-beam chat",
+                                            "cwd": acp_cwd,
+                                            "mcpServers": mcp_server_config()
+                                        });
+                                        if let Some(ref sid) = old_sid {
+                                            params["sessionId"] = serde_json::json!(sid);
+                                        }
+                                        let req = serde_json::json!({
+                                            "jsonrpc": "2.0", "id": new_id,
+                                            "method": "session/new",
+                                            "params": params
+                                        });
+                                        ws_send!(format!("{}\n", req));
                                     }
                                     continue;
                                 }
@@ -554,14 +577,13 @@ pub async fn run_acp_client(
                                         initialized = true;
                                         log::info!("ACP initialized (id={})", id);
                                         if session_id.is_some() {
-                                            // 重连 → 复用旧会话（Python 桥不杀 opencode 进程）
-                                            log::info!("[ACP] reconnect: reusing session {}", session_id.as_ref().unwrap());
-                                            let _ = event_tx.try_send(AcpEvent::SessionReady {
-                                                session_id: session_id.clone().unwrap(),
-                                            });
-                                        } else {
-                                            // 首次启动 → 自动创建会话
-                                            log::info!("[ACP] first start, creating session");
+                                            // 重连 → 独佔进程旧会话已失，重新创建
+                                            log::info!("[ACP] reconnect: old session lost, creating new");
+                                            session_id = None;
+                                        }
+                                        // 首次启动或旧会话已丢失 → 自动创建
+                                        if session_id.is_none() {
+                                            log::info!("[ACP] starting fresh, creating session");
                                             let new_id = next_id; next_id += 1;
                                             let req = serde_json::json!({
                                                 "jsonrpc": "2.0", "id": new_id,

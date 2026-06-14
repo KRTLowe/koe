@@ -9,6 +9,7 @@ from kaya_server.db import Database
 from kaya_server.auth import hash_passkey
 from kaya_server.connection_manager import ConnectionManager
 from kaya_server.ws_handler import WebSocketHandler
+from kaya_server.signal_handlers import get_copilot_context
 from kaya_transfer_hub.tool_defs import all_tools as shared_tools
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,8 @@ class MCPServer:
                 return await self._handle_call_client_tool(arguments)
             elif name == "get_signal_status":
                 return await self._handle_get_signal_status(arguments)
+            elif name == "get_copilot_context":
+                return await self._handle_get_copilot_context(arguments)
             else:
                 raise ValueError(f"Unknown tool: {name}")
 
@@ -188,6 +191,21 @@ class MCPServer:
         active_signals = self.ws_handler.signal_registry.get_active(client_id)
         active = any(s.name == signal_name for s in active_signals)
         return [TextContent(type="text", text=f"signal `{signal_name}` for client `{client_id}`: {'active' if active else 'inactive'}")]
+
+    async def _handle_get_copilot_context(self, args: dict) -> list[TextContent]:
+        client_id = args["client_id"]
+        ctx = get_copilot_context(client_id)
+        if not ctx:
+            return [TextContent(type="text", text="（暂无活跃的 copilot 监测任务）")]
+        lines = [f"🧑 **任务目标**: {ctx.get('question', '?')}"]
+        lines.append(f"⚡ **模式**: {ctx.get('mode', '?')}")
+        wr = ctx.get("window_rect", {})
+        if wr:
+            lines.append(f"📐 **窗口坐标**: x={wr.get('x')} y={wr.get('y')} w={wr.get('width')} h={wr.get('height')}")
+        hwnd = ctx.get("window_hwnd", "")
+        if hwnd:
+            lines.append(f"🪟 **HWND**: {hwnd}")
+        return [TextContent(type="text", text="\n".join(lines))]
 
     async def run_stdio(self):
         async with stdio_server() as (read_stream, write_stream):

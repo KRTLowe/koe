@@ -36,7 +36,7 @@ extern "system" {
 }
 
 #[cfg(target_os = "windows")]
-fn get_foreground_window_rect() -> Option<(i32, i32, i32, i32)> {
+fn get_foreground_window_info() -> Option<(isize, i32, i32, i32, i32)> {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd == 0 {
@@ -52,6 +52,7 @@ fn get_foreground_window_rect() -> Option<(i32, i32, i32, i32)> {
             return None;
         }
         Some((
+            hwnd,
             rect.left,
             rect.top,
             rect.right - rect.left,
@@ -61,7 +62,7 @@ fn get_foreground_window_rect() -> Option<(i32, i32, i32, i32)> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn get_foreground_window_rect() -> Option<(i32, i32, i32, i32)> {
+fn get_foreground_window_info() -> Option<(isize, i32, i32, i32, i32)> {
     None
 }
 
@@ -72,7 +73,7 @@ pub async fn send_copilot_signal(
     question: String,
     uia_tree: String,
     mode: CopilotMode,
-    window_rect: Option<(i32, i32, i32, i32)>,
+    window_info: Option<(isize, i32, i32, i32, i32)>,
 ) {
     let mut data = serde_json::json!({
         "question": question,
@@ -81,7 +82,8 @@ pub async fn send_copilot_signal(
         "timestamp": chrono::Utc::now().to_rfc3339(),
     });
 
-    if let Some((x, y, w, h)) = window_rect {
+    if let Some((hwnd, x, y, w, h)) = window_info {
+        data["window_hwnd"] = serde_json::json!(format!("0x{:x}", hwnd));
         data["window_rect"] = serde_json::json!({
             "x": x, "y": y, "width": w, "height": h,
         });
@@ -91,7 +93,7 @@ pub async fn send_copilot_signal(
         name: "copilot_query".to_string(),
         sticky: mode == CopilotMode::Continuous,
         priority: "high".to_string(),
-        notify_once: mode == CopilotMode::Continuous,
+        notify_once: false,
         data,
     };
 
@@ -138,12 +140,12 @@ pub async fn execute_copilot(
     let uia_tree = get_uia_tree().await;
     log::info!("Copilot UIA tree: {} chars", uia_tree.len());
 
-    let window_rect = get_foreground_window_rect();
-    if let Some((x, y, w, h)) = window_rect {
-        log::info!("Copilot window rect: x={} y={} w={} h={}", x, y, w, h);
+    let window_info = get_foreground_window_info();
+    if let Some((hwnd, x, y, w, h)) = window_info {
+        log::info!("Copilot window: hwnd=0x{:x} x={} y={} w={} h={}", hwnd, x, y, w, h);
     }
 
-    send_copilot_signal(signal_tx, question.clone(), uia_tree, mode, window_rect).await;
+    send_copilot_signal(signal_tx, question.clone(), uia_tree, mode, window_info).await;
     log::info!("Copilot signal sent");
 
     let _ = app.emit(

@@ -73,6 +73,7 @@ class McpAgent:
                 "list_all_client_tools": "list_all_client_tools",
                 "call_client_tool": "call_tool",
                 "get_signal_status": "get_signal_status",
+                "get_copilot_context": "get_copilot_context",
             }
             action = action_map.get(name)
             if action is None:
@@ -132,6 +133,12 @@ class McpAgent:
                 active = result.get("active", False)
                 return [TextContent(type="text",
                     text=f"signal `{arguments.get('signal_name', '?')}` for client `{arguments.get('client_id', '?')}`: {'active' if active else 'inactive'}")]
+
+            if name == "get_copilot_context":
+                ctx = result.get("context")
+                if not ctx:
+                    return [TextContent(type="text", text="（暂无活跃的 copilot 监测任务）")]
+                return [TextContent(type="text", text=ctx)]
 
             # send_file / register_client / remove_client
             return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
