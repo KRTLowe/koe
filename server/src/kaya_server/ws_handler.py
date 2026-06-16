@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import hashlib
+import ssl
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -16,6 +17,7 @@ from kaya_server.connection_manager import ConnectionManager
 from kaya_transfer_hub.tool_registry import ToolRegistry
 from kaya_server.signal_registry import SignalRegistry, SignalDispatcher, Priority
 from kaya_server.signal_handlers import register_all as register_signal_handlers
+from kaya_server.ratelimit import RateLimiter, IPFilter
 
 logger = logging.getLogger(__name__)
 
@@ -113,11 +115,17 @@ class WebSocketHandler:
         port: int = 9765,
         tool_registry: ToolRegistry | None = None,
         signal_registry: SignalRegistry | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        rate_limiter: RateLimiter | None = None,
+        ip_filter: IPFilter | None = None,
     ):
         self.db = db
         self.cm = connection_manager
         self.host = host
         self.port = port
+        self.ssl_context = ssl_context
+        self.rate_limiter = rate_limiter
+        self.ip_filter = ip_filter
         self._server: Optional[websockets.WebSocketServer] = None
         # file_id → asyncio.Future，用于等待客户端 file_ack
         self._pending_acks: dict[str, asyncio.Future] = {}
@@ -135,6 +143,7 @@ class WebSocketHandler:
             self._handle_client,
             self.host,
             self.port,
+            ssl=self.ssl_context,
             ping_interval=20,
             ping_timeout=10,
             max_size=None,  # 应用层自行控制大小（MAX_FILE_SIZE=500MB），协议层不做限制
@@ -144,7 +153,8 @@ class WebSocketHandler:
         )
         self.signal_dispatcher.set_send_callback(self._send_signal_notification)
         await self.signal_dispatcher.start()
-        logger.info(f"WebSocket server started on ws://{self.host}:{self.port}")
+        scheme = "wss" if self.ssl_context else "ws"
+        logger.info(f"WebSocket server started on {scheme}://{self.host}:{self.port}")
 
     async def stop(self):
         if self.signal_dispatcher:
@@ -156,7 +166,21 @@ class WebSocketHandler:
     async def _handle_client(self, websocket: WebSocketServerProtocol):
         """处理单个客户端连接。"""
         client_id = None
+        ip = websocket.remote_address[0] if websocket.remote_address else "0.0.0.0"
         try:
+            # ── IP 过滤器 / 速率限制 ──
+            if self.ip_filter and not self.ip_filter.is_allowed(ip):
+                logger.warning("Connection from %s rejected by IP filter", ip)
+                return
+            if self.rate_limiter:
+                if not self.rate_limiter.check_connection(ip):
+                    logger.warning("Connection from %s rate limited", ip)
+                    return
+                if not self.rate_limiter.check_concurrent(ip):
+                    logger.warning("Concurrent connection limit from %s exceeded", ip)
+                    return
+                self.rate_limiter.add_connection(ip)
+
             async for message in websocket:
                 # 二进制帧 = 上传文件内容
                 if isinstance(message, bytes):
@@ -200,6 +224,8 @@ class WebSocketHandler:
                         await websocket.send(json.dumps({"type": "auth_result", "ok": True}))
                         logger.info(f"Client authenticated: {client_id}")
                     else:
+                        if self.rate_limiter:
+                            self.rate_limiter.check_auth_failure(ip)
                         await websocket.send(json.dumps(
                             {"type": "auth_result", "ok": False, "error": "auth failed"}
                         ))
@@ -333,6 +359,8 @@ class WebSocketHandler:
         except json.JSONDecodeError:
             logger.warning(f"Invalid JSON from {client_id}")
         finally:
+            if self.rate_limiter:
+                self.rate_limiter.remove_connection(ip)
             if client_id:
                 state = self._uploads.pop(client_id, None)
                 if state:

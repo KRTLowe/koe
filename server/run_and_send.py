@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """WS 服务端 + Unix socket 命令接口。
 文件传输 WebSocket 服务，附带孤儿 ACP 进程清理。"""
+import argparse
 import asyncio
 import json
-import sys
 import os
 import signal
+import ssl
+import sys
 import logging
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -20,9 +22,18 @@ from kaya_server.signal_handlers import register_all as register_signal_handlers
 from kaya_server.signal_handlers import get_copilot_context, clear_copilot_context
 from kaya_server.constants import SOCKET_PATH
 from kaya_server.acp_bridge import start_acp_bridge
+from kaya_server.ratelimit import RateLimiter, IPFilter
 
-WS_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9765
-ACP_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
+parser = argparse.ArgumentParser(description="Kaya Transfer Hub — WS + ACP")
+parser.add_argument("ws_port", nargs="?", type=int, default=9765, help="WebSocket port (default: 9765)")
+parser.add_argument("acp_port", nargs="?", type=int, default=8765, help="ACP bridge port (default: 8765)")
+parser.add_argument("--cert", help="TLS certificate file (PEM), enables WSS on both ports")
+parser.add_argument("--key", help="TLS private key file (PEM)")
+parser.add_argument("--allow-ips", nargs="*", default=None, help="Allowed IPs/CIDRs (space-separated); unset = allow all")
+parser.add_argument("--deny-ips", nargs="*", default=None, help="Denied IPs/CIDRs (space-separated)")
+args = parser.parse_args()
+WS_PORT = args.ws_port
+ACP_PORT = args.acp_port
 
 logger = logging.getLogger("run_and_send")
 
@@ -236,13 +247,32 @@ async def main():
 
     register_signal_handlers(tool_registry)
 
-    ws = WebSocketHandler(db, cm, host="0.0.0.0", port=WS_PORT, tool_registry=tool_registry, signal_registry=signal_registry)
+    # 如果提供了证书和密钥，创建 SSLContext
+    ssl_ctx = None
+    if args.cert and args.key:
+        ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ssl_ctx.load_cert_chain(args.cert, args.key)
+
+    # 速率限制和 IP 过滤（所有参数可单独启用）
+    rate_limiter = RateLimiter()
+    ip_filter = IPFilter(allow=args.allow_ips, deny=args.deny_ips)
+
+    ws = WebSocketHandler(
+        db, cm, host="0.0.0.0", port=WS_PORT,
+        tool_registry=tool_registry, signal_registry=signal_registry,
+        ssl_context=ssl_ctx,
+        rate_limiter=rate_limiter, ip_filter=ip_filter,
+    )
     await ws.start()
-    print(f"WS server on ws://0.0.0.0:{WS_PORT}", flush=True)
+    scheme = "wss" if ssl_ctx else "ws"
+    print(f"WS server on {scheme}://0.0.0.0:{WS_PORT}", flush=True)
 
     # 启动 ACP 桥接（替代 @rebornix/stdio-to-ws）
-    asyncio.create_task(start_acp_bridge(port=ACP_PORT))
-    print(f"ACP bridge on ws://0.0.0.0:{ACP_PORT}", flush=True)
+    asyncio.create_task(start_acp_bridge(
+        port=ACP_PORT, ssl_context=ssl_ctx, db=db,
+        rate_limiter=rate_limiter, ip_filter=ip_filter,
+    ))
+    print(f"ACP bridge on {scheme}://0.0.0.0:{ACP_PORT}", flush=True)
 
     if os.path.exists(SOCKET_PATH):
         os.unlink(SOCKET_PATH)

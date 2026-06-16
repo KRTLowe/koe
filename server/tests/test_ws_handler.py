@@ -20,6 +20,7 @@ class FakeWebSocket:
         self._messages = iter(messages)
         self._stay_open = stay_open
         self.sent = []
+        self.remote_address = ("127.0.0.1", 54321)
 
     def __aiter__(self):
         return self

@@ -3,8 +3,13 @@ import asyncio
 import json
 import logging
 import os
+import ssl
 import uuid
 from urllib import request, error
+
+from kaya_server.db import Database
+from kaya_server.auth import verify_passkey
+from kaya_server.ratelimit import RateLimiter, IPFilter
 
 logger = logging.getLogger("acp_bridge")
 OPENCODE_BIN = os.environ.get("OPENCODE_BIN", "/root/.opencode/bin/opencode")
@@ -31,7 +36,13 @@ def _api(method: str, path: str, body: dict | None = None, timeout: int = 180) -
         return {}
 
 
-async def start_acp_bridge(port: int = 8765) -> None:
+async def start_acp_bridge(
+    port: int = 8765,
+    ssl_context: ssl.SSLContext | None = None,
+    db: Database | None = None,
+    rate_limiter: RateLimiter | None = None,
+    ip_filter: IPFilter | None = None,
+) -> None:
     import websockets
     import aiohttp
 
@@ -198,9 +209,48 @@ async def start_acp_bridge(port: int = 8765) -> None:
 
         async def handle_client(ws):
             cid = uuid.uuid4().hex[:8]
-            logger.info("ACP client connected: %s", cid)
-            await ws.send(json.dumps({"type": "connected", "clientId": cid}))
+            ip = ws.remote_address[0] if ws.remote_address else "0.0.0.0"
+            logger.info("ACP client connected from %s: %s", ip, cid)
 
+            # ── IP 过滤器 / 速率限制 ──
+            if ip_filter and not ip_filter.is_allowed(ip):
+                logger.warning("ACP connection from %s rejected by IP filter", ip)
+                return
+            if rate_limiter:
+                if not rate_limiter.check_connection(ip):
+                    logger.warning("ACP connection from %s rate limited", ip)
+                    return
+                if not rate_limiter.check_concurrent(ip):
+                    logger.warning("ACP concurrent connection limit from %s exceeded", ip)
+                    return
+                rate_limiter.add_connection(ip)
+
+            # ── 认证（db 为 None 时跳过，保持向后兼容）──
+            if db is not None:
+                await ws.send(json.dumps({"type": "auth_required"}))
+                authenticated = False
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                    if isinstance(raw, str):
+                        data = json.loads(raw)
+                        if data.get("type") == "auth":
+                            client_id = data.get("client_id", "")
+                            passkey = data.get("passkey", "")
+                            client = db.get_client(client_id)
+                            if client and verify_passkey(passkey, client.passkey_hash):
+                                authenticated = True
+                                await ws.send(json.dumps({"type": "auth_result", "ok": True}))
+                                logger.info("ACP client %s authenticated as %s", cid, client_id)
+                except (asyncio.TimeoutError, json.JSONDecodeError, Exception) as e:
+                    logger.warning("ACP client %s auth failed: %s", cid, e)
+
+                if not authenticated:
+                    if rate_limiter:
+                        rate_limiter.check_auth_failure(ip)
+                    await ws.send(json.dumps({"type": "auth_result", "ok": False, "error": "auth failed"}))
+                    return
+
+            await ws.send(json.dumps({"type": "connected", "clientId": cid}))
             session_id: str | None = None
 
             try:
@@ -308,6 +358,8 @@ async def start_acp_bridge(port: int = 8765) -> None:
             except Exception:
                 pass
             finally:
+                if rate_limiter:
+                    rate_limiter.remove_connection(ip)
                 # 清理该客户端相关的等待队列
                 for sid in list(_sessions):
                     _sessions[sid] = [(w, r) for w, r in _sessions[sid] if w is not ws]
@@ -317,11 +369,13 @@ async def start_acp_bridge(port: int = 8765) -> None:
 
         server = await websockets.serve(
             handle_client, "0.0.0.0", port,
+            ssl=ssl_context,
             ping_interval=20, ping_timeout=10,
             max_size=10 * 1024 * 1024,
         )
         server_ref[0] = server
-        logger.info("ACP bridge listening on ws://0.0.0.0:%d", port)
+        scheme = "wss" if ssl_context else "ws"
+        logger.info("ACP bridge listening on %s://0.0.0.0:%d", scheme, port)
 
         await server.wait_closed()
         sse_task.cancel()
