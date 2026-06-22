@@ -19,7 +19,7 @@ from kaya_server.signal_registry import SignalRegistry
 from kaya_server.signal_handlers import register_all as register_signal_handlers
 from kaya_server.signal_handlers import get_copilot_context, clear_copilot_context
 from kaya_server.constants import SOCKET_PATH
-from kaya_server.acp_bridge import start_acp_bridge
+from kaya_server.acp_bridge import start_acp_bridge, inject_prompt
 
 WS_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9765
 ACP_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
@@ -234,10 +234,20 @@ async def main():
     global signal_registry
     signal_registry = SignalRegistry()
 
+    # client_id → session_id 映射（用于信号直接注入 OpenCode serve）
+    client_session_map: dict[str, str] = {}
+
     register_signal_handlers(tool_registry)
 
-    ws = WebSocketHandler(db, cm, host="0.0.0.0", port=WS_PORT, tool_registry=tool_registry, signal_registry=signal_registry)
+    ws = WebSocketHandler(
+        db, cm, host="0.0.0.0", port=WS_PORT,
+        tool_registry=tool_registry, signal_registry=signal_registry,
+        client_session_map=client_session_map,
+    )
     await ws.start()
+    # 注入 session_inject 回调给 SignalDispatcher
+    if ws.signal_dispatcher:
+        ws.signal_dispatcher.set_session_inject_callback(inject_prompt)
     print(f"WS server on ws://0.0.0.0:{WS_PORT}", flush=True)
 
     # 启动 ACP 桥接（替代 @rebornix/stdio-to-ws）

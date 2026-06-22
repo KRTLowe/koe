@@ -133,8 +133,9 @@ fn save_config(
             let shared_signal_tx: Arc<
                 Mutex<Option<tokio::sync::mpsc::Sender<ws_client::SignalRequest>>>,
             > = Arc::new(Mutex::new(None));
-            start_acp_client(&app, &config, shared_signal_tx.clone());
-            start_ws_client(&app, config, shared_signal_tx);
+            let shared_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            start_acp_client(&app, &config, shared_signal_tx.clone(), shared_session_id.clone());
+            start_ws_client(&app, config, shared_signal_tx, shared_session_id);
         }
     }
     Ok(())
@@ -601,7 +602,7 @@ fn start_acp(app: tauri::AppHandle, state: tauri::State<AppState>) -> Result<(),
         *started = true;
         drop(started);
         drop(cfg);
-        start_acp_client(&app, &config, Arc::new(Mutex::new(None)));
+        start_acp_client(&app, &config, Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
         Ok(())
     } else {
         Err("请先配置服务器连接".to_string())
@@ -776,8 +777,9 @@ pub fn run() {
                 *state.ws_started.lock().unwrap() = true;
                 *state.acp_started.lock().unwrap() = true;
                 let shared_signal_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<ws_client::SignalRequest>>>> = Arc::new(Mutex::new(None));
-                start_acp_client(&handle, &config, shared_signal_tx.clone());
-                start_ws_client(&handle, config, shared_signal_tx);
+                let shared_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                start_acp_client(&handle, &config, shared_signal_tx.clone(), shared_session_id.clone());
+                start_ws_client(&handle, config, shared_signal_tx, shared_session_id);
             }
 
             app.handle().plugin(

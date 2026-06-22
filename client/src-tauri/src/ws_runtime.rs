@@ -12,6 +12,7 @@ pub(crate) fn start_ws_client(
     app: &AppHandle,
     config: AppConfig,
     shared_signal_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<SignalRequest>>>>,
+    shared_session_id: Arc<Mutex<Option<String>>>,
 ) {
     log::info!(
         "[lib] start_ws_client: server_url={}, client_id={}",
@@ -39,7 +40,7 @@ pub(crate) fn start_ws_client(
     log::info!("[lib] start_ws_client: channels created, spawning tasks");
 
     tauri::async_runtime::spawn(async move {
-        ws_client::run_client(config, event_tx, upload_rx, signal_rx, re_register_rx).await;
+        ws_client::run_client(config, event_tx, upload_rx, signal_rx, re_register_rx, shared_session_id).await;
     });
 
     let handle = app.clone();
@@ -99,22 +100,6 @@ pub(crate) fn start_ws_client(
                         },
                     ) {
                         log::error!("[lib] Failed to persist file transfer record: {}", e);
-                    }
-                }
-                WsEvent::AcpInject { text } => {
-                    log::info!("[lib] WS event: AcpInject rcvd, len={}", text.len());
-                    if let Some(s) = handle.try_state::<AppState>() {
-                        if let Ok(tx) = s.acp_tx.lock() {
-                            if let Some(tx) = tx.as_ref() {
-                                if tx.try_send(text.clone()).is_err() {
-                                    log::error!("[lib] Failed to forward ACP inject message");
-                                } else {
-                                    log::info!("[lib] ACP inject forwarded to acp_tx");
-                                }
-                            } else {
-                                log::info!("[lib] ACP inject dropped: ACP client not started yet");
-                            }
-                        }
                     }
                 }
                 WsEvent::ToolCallStarted { name } => {

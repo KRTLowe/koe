@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use url::Url;
@@ -89,9 +90,6 @@ pub enum WsEvent {
         name: String,
         size: u64,
         path: PathBuf,
-    },
-    AcpInject {
-        text: String,
     },
     Error(String),
     ToolCallStarted {
@@ -199,6 +197,7 @@ pub async fn run_client(
     mut upload_rx: mpsc::Receiver<UploadRequest>,
     mut signal_rx: mpsc::Receiver<SignalRequest>,
     mut re_register_rx: mpsc::Receiver<()>,
+    shared_session_id: Arc<Mutex<Option<String>>>,
 ) {
     // 验证 URL 格式
     if let Err(e) = Url::parse(&config.server_url) {
@@ -275,11 +274,19 @@ pub async fn run_client(
         let (mut write, mut read) = ws_stream.split();
 
         log::info!("[WSClient] sending auth: client_id={}", config.client_id);
-        let auth_payload = serde_json::json!({
+        let session_id_snapshot = shared_session_id
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let mut auth_payload = serde_json::json!({
             "type": "auth",
             "client_id": config.client_id,
             "passkey": config.passkey,
         });
+        if let Some(ref sid) = session_id_snapshot {
+            auth_payload["session_id"] = serde_json::Value::String(sid.clone());
+            log::info!("[WSClient] auth with session_id={}", sid);
+        }
         if write
             .send(Message::Text(auth_payload.to_string()))
             .await
@@ -389,6 +396,17 @@ pub async fn run_client(
                                 });
                                 log::info!("Signal clear: {}", signal_name);
                                 let _ = write.send(Message::Text(clear_msg.to_string())).await;
+                            }
+                            continue;
+                        }
+                        if req.name == "__session_bind__" {
+                            if let Some(session_id) = req.data.get("session_id").and_then(|v| v.as_str()) {
+                                let bind_msg = serde_json::json!({
+                                    "type": "session_bind",
+                                    "session_id": session_id,
+                                });
+                                log::info!("Session bind: {}", session_id);
+                                let _ = write.send(Message::Text(bind_msg.to_string())).await;
                             }
                             continue;
                         }
@@ -761,17 +779,6 @@ pub async fn run_client(
                                                 start_exec.elapsed(), result.is_error, result.upload_path.is_some());
                                             let _ = tool_done.send((request_id, tn, result)).await;
                                         });
-                                    }
-                                    ClientboundMessage::AcpInject { text } => {
-                                        if !text.is_empty() {
-                                            let text_preview = safe_truncate(&text, 80);
-                                            log::info!("[WSClient] acp_inject: preview={}", text_preview);
-                                            if event_tx.try_send(WsEvent::AcpInject {
-                                                text,
-                                            }).is_err() {
-                                                log::error!("[WSClient] acp_inject: event channel full or closed");
-                                            }
-                                        }
                                     }
                                     ClientboundMessage::SignalAck => {
                                         // 服务端确认收到信号，不需要额外处理

@@ -113,19 +113,19 @@ class WebSocketHandler:
         port: int = 9765,
         tool_registry: ToolRegistry | None = None,
         signal_registry: SignalRegistry | None = None,
+        client_session_map: dict[str, str] | None = None,
     ):
         self.db = db
         self.cm = connection_manager
         self.host = host
         self.port = port
         self._server: Optional[websockets.WebSocketServer] = None
-        # file_id → asyncio.Future，用于等待客户端 file_ack
         self._pending_acks: dict[str, asyncio.Future] = {}
         self.tool_registry = tool_registry or ToolRegistry()
         self.signal_registry = signal_registry or SignalRegistry()
         self.signal_dispatcher: SignalDispatcher | None = None
-        # client_id → UploadState  进行中的上传
         self._uploads: dict[str, UploadState] = {}
+        self.client_session_map = client_session_map or {}
 
     async def start(self):
         # 注册默认信号处理器（serve 和 run_and_send 共用）
@@ -141,8 +141,8 @@ class WebSocketHandler:
         )
         self.signal_dispatcher = SignalDispatcher(
             self.signal_registry, self.tool_registry,
+            client_session_map=self.client_session_map,
         )
-        self.signal_dispatcher.set_send_callback(self._send_signal_notification)
         await self.signal_dispatcher.start()
         logger.info(f"WebSocket server started on ws://{self.host}:{self.port}")
 
@@ -197,6 +197,11 @@ class WebSocketHandler:
                     passkey = data.get("passkey")
                     if await self._authenticate(client_id, passkey):
                         self.cm.register(client_id, websocket)
+                        # 如果 auth 消息带了 session_id（WS 重连时），立即重建映射
+                        session_id = data.get("session_id")
+                        if session_id and client_id:
+                            self.client_session_map[client_id] = session_id
+                            logger.info(f"Session bind (auth): {client_id} → {session_id}")
                         await websocket.send(json.dumps({"type": "auth_result", "ok": True}))
                         logger.info(f"Client authenticated: {client_id}")
                     else:
@@ -319,6 +324,12 @@ class WebSocketHandler:
                             notify_once=notify_once,
                         )
 
+                elif msg_type == "session_bind":
+                    session_id = data.get("session_id", "")
+                    if session_id and client_id:
+                        self.client_session_map[client_id] = session_id
+                        logger.info(f"Session bind: {client_id} → {session_id}")
+
                 elif msg_type == "signal_clear":
                     signal_name = data.get("name")
                     if signal_name and client_id:
@@ -339,19 +350,9 @@ class WebSocketHandler:
                     state.abort()
                 self.cm.unregister(client_id)
                 self.signal_registry.clear_client(client_id)
+                self.client_session_map.pop(client_id, None)
                 if self.tool_registry:
                     self.tool_registry.clear_client(client_id)
-
-    async def _send_signal_notification(self, client_id: str, text: str):
-        """被 SignalDispatcher 回调：向客户端发送 acp_inject 通知。"""
-        ws = self.cm.get_connection(client_id)
-        if ws is None:
-            logger.warning("Signal notification dropped: client %s offline", client_id)
-            return
-        try:
-            await ws.send(json.dumps({"type": "acp_inject", "text": text}))
-        except Exception as e:
-            logger.error("Failed to send signal notification to %s: %s", client_id, e)
 
     async def _authenticate(self, client_id: str, passkey: str) -> bool:
         if not client_id or not passkey:

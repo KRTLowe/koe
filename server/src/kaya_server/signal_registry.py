@@ -129,9 +129,12 @@ class SignalRegistry:
 class SignalDispatcher:
     """信号调度循环。
 
-    按优先级从队列取信号，通过回调发送 acp_inject。
+    按优先级从队列取信号，通过 session_inject_cb 直接注入 OpenCode serve。
     受最小通知间隔控制，避免刷屏。
     粘性信号按 TTL 重新入队，直到被 clear。
+
+    client_session_map: client_id → session_id，由 WS handler 维护。
+    客户端通过 session_bind / session_unbind 消息同步。
     """
 
     def __init__(
@@ -141,20 +144,22 @@ class SignalDispatcher:
         *,
         min_interval: float = 5.0,
         sticky_ttl: float = 30.0,
+        client_session_map: dict[str, str] | None = None,
     ):
         self.registry = registry
         self.tool_registry = tool_registry
         self.min_interval = min_interval
         self.sticky_ttl = sticky_ttl
+        self.client_session_map = client_session_map or {}
 
         self._task: asyncio.Task | None = None
         self._last_notified: float = 0
-        # send_notification(client_id, text) -> Coroutine
-        self._send_cb: Callable[[str, str], Coroutine] | None = None
+        # inject_prompt(session_id, text) -> Coroutine
+        self._session_inject_cb: Callable[[str, str], Coroutine] | None = None
 
-    def set_send_callback(self, cb: Callable[[str, str], Coroutine]):
-        """设置 acp_inject 发送回调。由 WebSocketHandler 提供。"""
-        self._send_cb = cb
+    def set_session_inject_callback(self, cb: Callable[[str, str], Coroutine]):
+        """设置直接注入 OpenCode serve 的回调。由 run_and_send.py 提供。"""
+        self._session_inject_cb = cb
 
     async def start(self):
         self._task = asyncio.create_task(self._dispatch_loop())
@@ -177,51 +182,56 @@ class SignalDispatcher:
             since_last = now - self._last_notified
             wait = max(0.0, self.min_interval - since_last)
 
-            # 用超时等队列，同时也允许定时检查粘性信号是否需要重新通知
             try:
                 _, _, entry = await asyncio.wait_for(
                     self.registry._queue.get(),
                     timeout=max(wait, 0.5),
                 )
             except asyncio.TimeoutError:
-                # 队列空 → 检查粘性信号是否需要重新入队
                 self._requeue_stale_sticky()
                 continue
 
-            # ── 处理取出的条目 ──
-
-            # 如果粘性信号已被清除，跳过
             if entry.sticky and not self._is_active(entry):
                 continue
 
-            # 检查间隔 —— CRITICAL 可跳过
             elapsed = time.monotonic() - self._last_notified
             if entry.priority != Priority.CRITICAL and elapsed < self.min_interval:
-                # 间隔未到 — 等待剩余时间后重新检查
                 await asyncio.sleep(self.min_interval - elapsed)
-                # 等待期间可能已被清除
                 if entry.sticky and not self._is_active(entry):
                     continue
 
-            # 用 handler 产消息
             msg = self.tool_registry.handle_signal(
                 entry.client_id, entry.name, entry.data,
             )
             if msg is None:
-                # handler 返回 None = 不需要通知
                 continue
 
-            # 发送通知
-            if self._send_cb:
-                try:
-                    await self._send_cb(entry.client_id, msg)
-                except Exception as e:
-                    logger.error("SignalDispatcher send failed: %s", e)
+            # 发送通知：通过 session 直接注入 OpenCode serve
+            if entry.client_id:
+                # 指定客户端 → 注入该客户端的 session
+                session_id = self.client_session_map.get(entry.client_id)
+                if session_id and self._session_inject_cb:
+                    try:
+                        await self._session_inject_cb(session_id, msg)
+                    except Exception as e:
+                        logger.error("SignalDispatcher session inject failed (client=%s session=%s): %s",
+                                     entry.client_id, session_id, e)
+                else:
+                    logger.warning("SignalDispatcher: no session bound for client %s, signal %s dropped",
+                                   entry.client_id, entry.name)
+            else:
+                # 未指定客户端 → 广播到全部活跃 session
+                if not self.client_session_map:
+                    logger.warning("SignalDispatcher: no sessions available, signal %s dropped", entry.name)
+                elif self._session_inject_cb:
+                    for sid in set(self.client_session_map.values()):
+                        try:
+                            await self._session_inject_cb(sid, msg)
+                        except Exception as e:
+                            logger.error("SignalDispatcher broadcast inject failed (session=%s): %s", sid, e)
 
             self._last_notified = time.monotonic()
             entry.last_notified = self._last_notified
-
-            # 粘性信号不立即重新入队 —— 由 _requeue_stale_sticky 在 TTL 到期后处理
 
     # ── 辅助 ──
 

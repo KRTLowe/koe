@@ -13,6 +13,7 @@ pub(crate) fn start_acp_client(
     app: &AppHandle,
     config: &AppConfig,
     shared_signal_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<SignalRequest>>>>,
+    shared_session_id: Arc<Mutex<Option<String>>>,
 ) {
     use tokio::sync::mpsc;
 
@@ -29,8 +30,9 @@ pub(crate) fn start_acp_client(
     let acp_url = acp_url_from_config(config);
     let acp_cwd = config.acp_cwd.clone().unwrap_or_default();
 
+    let signal_tx_for_acp = shared_signal_tx.clone();
     tauri::async_runtime::spawn(async move {
-        acp_client::run_acp_client(acp_url, event_tx, msg_rx, acp_cwd, shared_signal_tx).await;
+        acp_client::run_acp_client(acp_url, event_tx, msg_rx, acp_cwd, signal_tx_for_acp).await;
     });
 
     let handle = app.clone();
@@ -168,6 +170,22 @@ pub(crate) fn start_acp_client(
                     if let Some(s) = handle.try_state::<AppState>() {
                         if let Ok(mut sid) = s.session_id.lock() {
                             *sid = Some(session_id.clone());
+                        }
+                    }
+                    if let Ok(mut sid) = shared_session_id.lock() {
+                        *sid = Some(session_id.clone());
+                    }
+                    // 同步 session_id 到服务端，让信号系统知道该往哪个 session 注入
+                    if let Ok(guard) = shared_signal_tx.lock() {
+                        if let Some(tx) = guard.as_ref() {
+                            let req = crate::ws_client::SignalRequest {
+                                name: "__session_bind__".to_string(),
+                                sticky: false,
+                                priority: "high".to_string(),
+                                notify_once: false,
+                                data: serde_json::json!({"session_id": session_id}),
+                            };
+                            let _ = tx.try_send(req);
                         }
                     }
                     let _ =

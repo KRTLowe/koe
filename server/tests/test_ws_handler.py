@@ -101,6 +101,48 @@ class TestAuthenticate:
         with contextlib.suppress(asyncio.CancelledError):
             await task
 
+    async def test_auth_with_session_id_binds_map(self, handler, db, cm):
+        """auth 消息带 session_id 时，立即建立 client→session 映射（WS 重连场景）。"""
+        passkey_hash = hash_passkey("secret")
+        db.register_client("pc-01", "Test PC", passkey_hash)
+        websocket = FakeWebSocket(
+            [
+                json.dumps({"type": "auth", "client_id": "pc-01", "passkey": "secret", "session_id": "sess-123"}),
+                json.dumps({"type": "heartbeat"}),
+            ],
+            stay_open=True,
+        )
+
+        task = asyncio.create_task(handler._handle_client(websocket))
+        await asyncio.sleep(0.01)
+
+        assert cm.is_online("pc-01") is True
+        assert handler.client_session_map.get("pc-01") == "sess-123"
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def test_auth_without_session_id_does_not_bind(self, handler, db, cm):
+        """auth 消息不带 session_id 时，不建映射（冷启动，等 session_bind）。"""
+        passkey_hash = hash_passkey("secret")
+        db.register_client("pc-01", "Test PC", passkey_hash)
+        websocket = FakeWebSocket(
+            [
+                json.dumps({"type": "auth", "client_id": "pc-01", "passkey": "secret"}),
+                json.dumps({"type": "heartbeat"}),
+            ],
+            stay_open=True,
+        )
+
+        task = asyncio.create_task(handler._handle_client(websocket))
+        await asyncio.sleep(0.01)
+
+        assert cm.is_online("pc-01") is True
+        assert "pc-01" not in handler.client_session_map
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
 
 class TestSendFile:
     async def test_client_offline(self, handler):

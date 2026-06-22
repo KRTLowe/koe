@@ -32,9 +32,6 @@ pub(crate) enum ClientboundMessage {
         name: String,
         arguments: Value,
     },
-    AcpInject {
-        text: String,
-    },
     SignalAck,
     Unknown {
         message_type: String,
@@ -91,9 +88,6 @@ impl ClientboundMessage {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({})),
-            },
-            "acp_inject" => Self::AcpInject {
-                text: string_or_default(&value, "text"),
             },
             "signal_ack" => Self::SignalAck,
             unknown => Self::Unknown {
@@ -229,12 +223,6 @@ mod tests {
                     ok: true,
                     path: Some("/tmp/a.png".to_string()),
                     error: None,
-                },
-            ),
-            (
-                r#"{"type":"acp_inject","text":"hello"}"#,
-                ClientboundMessage::AcpInject {
-                    text: "hello".to_string(),
                 },
             ),
             (

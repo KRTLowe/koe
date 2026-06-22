@@ -91,41 +91,86 @@ class TestSignalRegistry:
 class TestSignalDispatcher:
     @pytest.mark.asyncio
     async def test_dispatcher_sends_notification(self):
-        """调度器应该调用 send_callback 发送 acp_inject。"""
+        """调度器通过 session_inject_cb 发送通知。"""
         reg = SignalRegistry()
         tool_registry = _MockToolRegistry("系统消息")
-        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.1)
+        session_map = {"pc-01": "session-abc"}
+        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.1, client_session_map=session_map)
 
         sent = []
 
-        async def fake_send(client_id, text):
-            sent.append((client_id, text))
+        async def fake_inject(session_id, text):
+            sent.append((session_id, text))
 
-        dispatcher.set_send_callback(fake_send)
+        dispatcher.set_session_inject_callback(fake_inject)
         await dispatcher.start()
 
-        # 入队一个一次性信号
         reg.push("pc-01", "test", {"key": "val"}, sticky=False)
         await asyncio.sleep(0.3)
 
         await dispatcher.stop()
         assert len(sent) >= 1
-        assert sent[0][0] == "pc-01"
+        assert sent[0][0] == "session-abc"
         assert "系统消息" in sent[0][1]
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_drops_when_no_session_bound(self):
+        """没有 session 绑定时信号被丢弃，不抛异常。"""
+        reg = SignalRegistry()
+        tool_registry = _MockToolRegistry("msg")
+        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.1, client_session_map={})
+
+        sent = []
+
+        async def fake_inject(session_id, text):
+            sent.append(text)
+
+        dispatcher.set_session_inject_callback(fake_inject)
+        await dispatcher.start()
+
+        reg.push("pc-01", "test", {}, sticky=False)
+        await asyncio.sleep(0.3)
+
+        await dispatcher.stop()
+        assert len(sent) == 0
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_broadcast_when_no_client_id(self):
+        """未指定 client_id 时广播到全部活跃 session。"""
+        reg = SignalRegistry()
+        tool_registry = _MockToolRegistry("broadcast_msg")
+        session_map = {"pc-01": "s1", "pc-02": "s2", "pc-03": "s2"}  # 有重复
+        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.1, client_session_map=session_map)
+
+        sent = []
+
+        async def fake_inject(session_id, text):
+            sent.append(session_id)
+
+        dispatcher.set_session_inject_callback(fake_inject)
+        await dispatcher.start()
+
+        reg.push("", "global", {}, sticky=False)  # 空 client_id
+        await asyncio.sleep(0.3)
+
+        await dispatcher.stop()
+        assert len(sent) == 2, f"Expected 2 unique sessions, got {len(sent)}: {sent}"
+        assert sorted(sent) == ["s1", "s2"]
 
     @pytest.mark.asyncio
     async def test_dispatcher_respects_interval(self):
         """调度器不应该在间隔期内发送第二条消息。"""
         reg = SignalRegistry()
         tool_registry = _MockToolRegistry("msg")
-        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.5)
+        session_map = {"pc-01": "s1"}
+        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.5, client_session_map=session_map)
 
         sent_times = []
 
-        async def fake_send(client_id, text):
+        async def fake_inject(session_id, text):
             sent_times.append(asyncio.get_event_loop().time())
 
-        dispatcher.set_send_callback(fake_send)
+        dispatcher.set_session_inject_callback(fake_inject)
         await dispatcher.start()
 
         reg.push("pc-01", "a", {}, sticky=False)
@@ -133,8 +178,6 @@ class TestSignalDispatcher:
         await asyncio.sleep(0.15)
 
         await dispatcher.stop()
-
-        # 第一条应该发了，第二条受间隔控制
         assert len(sent_times) == 1
 
     @pytest.mark.asyncio
@@ -142,22 +185,21 @@ class TestSignalDispatcher:
         """CRITICAL 优先级跳过间隔限制。"""
         reg = SignalRegistry()
         tool_registry = _MockToolRegistry("msg")
-        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=9999)  # 很长的间隔
+        session_map = {"pc-01": "s1"}
+        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=9999, client_session_map=session_map)
 
         sent_count = 0
 
-        async def fake_send(client_id, text):
+        async def fake_inject(session_id, text):
             nonlocal sent_count
             sent_count += 1
 
-        dispatcher.set_send_callback(fake_send)
+        dispatcher.set_session_inject_callback(fake_inject)
         await dispatcher.start()
 
-        # 先发一个 NORMAL，被间隔挡住
         reg.push("pc-01", "normal", {}, sticky=False)
         await asyncio.sleep(0.1)
 
-        # 再发一个 CRITICAL，应该跳过间隔
         reg.push("pc-01", "critical", {}, sticky=False, priority=Priority.CRITICAL)
         await asyncio.sleep(0.2)
 
@@ -169,24 +211,24 @@ class TestSignalDispatcher:
         """粘性信号处理后应该重新入队。"""
         reg = SignalRegistry()
         tool_registry = _MockToolRegistry("msg")
-        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.1, sticky_ttl=0.3)
+        session_map = {"pc-01": "s1"}
+        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.1, sticky_ttl=0.3,
+                                      client_session_map=session_map)
 
         call_count = 0
 
-        async def fake_send(client_id, text):
+        async def fake_inject(session_id, text):
             nonlocal call_count
             call_count += 1
 
-        dispatcher.set_send_callback(fake_send)
+        dispatcher.set_session_inject_callback(fake_inject)
         await dispatcher.start()
 
         reg.push("pc-01", "sticky_test", {}, sticky=True)
 
-        # 等足够时间让 TTL 触发重新入队
         await asyncio.sleep(1.0)
 
         await dispatcher.stop()
-        # 应该至少通知了 2 次（初始 + TTL 后重新通知）
         assert call_count >= 2, f"Expected >=2, got {call_count}"
 
     @pytest.mark.asyncio
@@ -194,41 +236,42 @@ class TestSignalDispatcher:
         """清除粘性信号后不应再重新入队。"""
         reg = SignalRegistry()
         tool_registry = _MockToolRegistry("msg")
-        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.1, sticky_ttl=0.2)
+        session_map = {"pc-01": "s1"}
+        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.1, sticky_ttl=0.2,
+                                      client_session_map=session_map)
 
         call_count = 0
 
-        async def fake_send(client_id, text):
+        async def fake_inject(session_id, text):
             nonlocal call_count
             call_count += 1
 
-        dispatcher.set_send_callback(fake_send)
+        dispatcher.set_session_inject_callback(fake_inject)
         await dispatcher.start()
 
         reg.push("pc-01", "sticky_test", {}, sticky=True)
         await asyncio.sleep(0.15)
 
-        # 清除信号
         reg.clear("pc-01", "sticky_test")
         await asyncio.sleep(0.5)
 
         await dispatcher.stop()
-        # 清除后不应再通知
         assert call_count == 1, f"Expected 1, got {call_count}"
 
     @pytest.mark.asyncio
     async def test_handler_returns_none_skips_notification(self):
         """handler 返回 None 时不发送通知。"""
         reg = SignalRegistry()
-        tool_registry = _MockToolRegistry(None)  # handler 返回 None
-        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.1)
+        tool_registry = _MockToolRegistry(None)
+        session_map = {"pc-01": "s1"}
+        dispatcher = SignalDispatcher(reg, tool_registry, min_interval=0.1, client_session_map=session_map)
 
         sent = []
 
-        async def fake_send(client_id, text):
+        async def fake_inject(session_id, text):
             sent.append(text)
 
-        dispatcher.set_send_callback(fake_send)
+        dispatcher.set_session_inject_callback(fake_inject)
         await dispatcher.start()
 
         reg.push("pc-01", "silent", {}, sticky=False)

@@ -10,7 +10,7 @@ logger = logging.getLogger("acp_bridge")
 OPENCODE_BIN = os.environ.get("OPENCODE_BIN", "/root/.opencode/bin/opencode")
 SERVE_PORT = 4097
 SERVE_BASE = f"http://127.0.0.1:{SERVE_PORT}"
-CWD = "/kaya/tmp_workplace/kaya-beam"
+CWD = os.environ.get("KAYA_CWD", "/kaya/tmp_workplace/kaya-beam")
 
 
 def _api(method: str, path: str, body: dict | None = None, timeout: int = 180) -> dict:
@@ -29,6 +29,19 @@ def _api(method: str, path: str, body: dict | None = None, timeout: int = 180) -
         return {"error": e.code, "body": e.read().decode(errors="replace")[:200]}
     except json.JSONDecodeError:
         return {}
+
+
+async def inject_prompt(session_id: str, text: str) -> None:
+    """向 OpenCode serve 直接注入信号 prompt（不经过客户端）。
+
+    由 SignalDispatcher 调用 —— 替代旧的 acp_inject 绕路。
+    """
+    import asyncio as _asyncio
+    parts = [{"type": "text", "text": text}]
+    await _asyncio.to_thread(
+        _api, "POST", f"/session/{session_id}/prompt_async",
+        {"parts": parts}, 30,
+    )
 
 
 async def start_acp_bridge(port: int = 8765) -> None:
@@ -234,6 +247,7 @@ async def start_acp_bridge(port: int = 8765) -> None:
                         params = req.get("params", {})
                         old_sid = params.get("sessionId")
                         title = params.get("title", "kaya-beam chat")
+                        session_cwd = params.get("cwd", CWD)
 
                         if old_sid:
                             info = await asyncio.to_thread(_api, "GET", f"/session/{old_sid}", timeout=5)
@@ -241,10 +255,10 @@ async def start_acp_bridge(port: int = 8765) -> None:
                                 session_id = old_sid
                                 logger.info("ACP client %s: loaded session %s", cid, session_id)
                             else:
-                                result = await asyncio.to_thread(_api, "POST", "/session", {"title": title}, 10)
+                                result = await asyncio.to_thread(_api, "POST", "/session", {"title": title, "cwd": session_cwd}, 10)
                                 session_id = result.get("id", "?")
                         else:
-                            result = await asyncio.to_thread(_api, "POST", "/session", {"title": title}, 10)
+                            result = await asyncio.to_thread(_api, "POST", "/session", {"title": title, "cwd": session_cwd}, 10)
                             session_id = result.get("id", "?")
 
                         await ws.send(json.dumps({
