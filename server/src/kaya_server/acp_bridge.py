@@ -313,6 +313,22 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
                         # 加入等待队列
                         _sessions.setdefault(session_id, []).append((ws, req_id))
 
+                        # 立即发送一次 keepalive，重置客户端空闲计时
+                        try:
+                            await ws.send(json.dumps({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "update": {
+                                        "sessionUpdate": "keepalive",
+                                        "content": {"type": "text", "text": ""},
+                                    },
+                                },
+                            }))
+                        except Exception:
+                            pass
+
                         # 异步发送（立即返回）
                         await asyncio.to_thread(
                             _api, "POST", f"/session/{session_id}/prompt_async",
