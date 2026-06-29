@@ -319,35 +319,20 @@ class WebSocketHandler:
                     signal_name = data.get("name")
                     signal_data = data.get("data", {})
                     if signal_name and client_id:
-                        if signal_name == "check_acp_health":
-                            from kaya_server.signal_handlers import check_acp_health_handler
-                            result = check_acp_health_handler(client_id, signal_data)
-                            session_id = self.client_session_map.get(client_id)
-                            if not session_id and self.active_session_ref:
-                                session_id = self.active_session_ref.get("session_id")
-                            if session_id:
-                                from kaya_server.acp_bridge import send_direct
-                                await send_direct(session_id, result or "HEALTH:unknown")
-                            await websocket.send(json.dumps({
-                                "type": "signal_ack",
-                                "name": signal_name,
-                                "ok": True,
-                            }))
-                        else:
-                            logger.info(f"Signal '{signal_name}' from {client_id}: {signal_data}")
-                            await websocket.send(json.dumps({
-                                "type": "signal_ack",
-                                "name": signal_name,
-                                "ok": True,
-                            }))
-                            sticky = data.get("sticky", False)
-                            priority = Priority.from_str(data.get("priority", "normal"))
-                            notify_once = data.get("notify_once", False)
-                            self.signal_registry.push(
-                                client_id, signal_name, signal_data,
-                                sticky=sticky, priority=priority,
-                                notify_once=notify_once,
-                            )
+                        logger.info(f"Signal '{signal_name}' from {client_id}: {signal_data}")
+                        await websocket.send(json.dumps({
+                            "type": "signal_ack",
+                            "name": signal_name,
+                            "ok": True,
+                        }))
+                        sticky = data.get("sticky", False)
+                        priority = Priority.from_str(data.get("priority", "normal"))
+                        notify_once = data.get("notify_once", False)
+                        self.signal_registry.push(
+                            client_id, signal_name, signal_data,
+                            sticky=sticky, priority=priority,
+                            notify_once=notify_once,
+                        )
 
                 elif msg_type == "session_bind":
                     session_id = data.get("session_id", "")

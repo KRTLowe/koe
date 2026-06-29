@@ -12,9 +12,7 @@ SERVE_PORT = 4097
 SERVE_BASE = f"http://127.0.0.1:{SERVE_PORT}"
 CWD = os.environ.get("KAYA_CWD", "/kaya/tmp_workplace/kaya-beam")
 
-# 模块级，供 send_direct 绕过 LLM 直接下发
-_sessions: dict[str, list] = {}
-_reasoning_parts: set[str] = set()
+
 
 
 def _api(method: str, path: str, body: dict | None = None, timeout: int = 180) -> dict:
@@ -46,39 +44,6 @@ async def inject_prompt(session_id: str, text: str) -> None:
         _api, "POST", f"/session/{session_id}/prompt_async",
         {"parts": parts}, 30,
     )
-
-
-async def send_direct(session_id: str, text: str) -> None:
-    """直接发送文本到 ACP 客户端 WebSocket，不走 LLM 处理。
-
-    inject_prompt 走 LLM 回路（prompt → 生成 → SSE → 分发），
-    这个函数绕过 LLM，直接把 text 作为当前 pending prompt 的完整回复发给客户端。
-    """
-    clients = _sessions.get(session_id)
-    if not clients:
-        logger.warning("send_direct: session %s not found or no pending prompt", session_id)
-        return
-    ws, req_id = clients[0]
-    await ws.send(json.dumps({
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {
-            "sessionId": session_id,
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": {"type": "text", "text": text},
-            },
-        },
-    }))
-    _sessions[session_id].pop(0)
-    if not _sessions[session_id]:
-        del _sessions[session_id]
-    await ws.send(json.dumps({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "result": {"stopReason": "end_turn"},
-    }))
-    logger.info("send_direct: delivered to session %s (%d chars)", session_id, len(text))
 
 
 async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) -> None:
@@ -122,7 +87,8 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
 
         watch_task = asyncio.create_task(_watch_proc())
 
-        # 使用模块级 _sessions / _reasoning_parts
+        _sessions: dict[str, list] = {}
+        _reasoning_parts: set[str] = set()
 
         # ── SSE reader ──
 
