@@ -144,7 +144,7 @@ def copilot_query_handler(client_id: str, data: dict) -> str | None:
 
 
 def check_acp_health_handler(client_id: str, data: dict) -> str | None:
-    """诊断 opencode acp 进程是否健康（无阻塞，纯即时检查）。
+    """诊断 opencode serve 进程是否健康（无阻塞，纯即时检查）。
 
     返回格式:
       HEALTH:healthy:<detail>   — 进程存在
@@ -153,12 +153,12 @@ def check_acp_health_handler(client_id: str, data: dict) -> str | None:
     import subprocess
 
     result = subprocess.run(
-        ["pgrep", "-f", "opencode acp"],
+        ["pgrep", "-f", "opencode serve"],
         capture_output=True, text=True, timeout=5,
     )
     pids_text = result.stdout.strip()
     if not pids_text:
-        return "HEALTH:dead:no opencode acp process found"
+        return "HEALTH:dead:no opencode serve process found"
 
     pids = [int(p) for p in pids_text.split() if p.strip()]
 
