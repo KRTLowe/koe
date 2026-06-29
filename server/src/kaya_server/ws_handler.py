@@ -114,6 +114,7 @@ class WebSocketHandler:
         tool_registry: ToolRegistry | None = None,
         signal_registry: SignalRegistry | None = None,
         client_session_map: dict[str, str] | None = None,
+        active_session_ref: dict[str, str | None] | None = None,
     ):
         self.db = db
         self.cm = connection_manager
@@ -126,6 +127,7 @@ class WebSocketHandler:
         self.signal_dispatcher: SignalDispatcher | None = None
         self._uploads: dict[str, UploadState] = {}
         self.client_session_map = client_session_map or {}
+        self.active_session_ref = active_session_ref
 
     async def start(self):
         # 注册默认信号处理器（serve 和 run_and_send 共用）
@@ -142,6 +144,7 @@ class WebSocketHandler:
         self.signal_dispatcher = SignalDispatcher(
             self.signal_registry, self.tool_registry,
             client_session_map=self.client_session_map,
+            active_session_ref=self.active_session_ref,
         )
         await self.signal_dispatcher.start()
         logger.info(f"WebSocket server started on ws://{self.host}:{self.port}")
@@ -197,11 +200,19 @@ class WebSocketHandler:
                     passkey = data.get("passkey")
                     if await self._authenticate(client_id, passkey):
                         self.cm.register(client_id, websocket)
-                        # 如果 auth 消息带了 session_id（WS 重连时），立即重建映射
                         session_id = data.get("session_id")
                         if session_id and client_id:
                             self.client_session_map[client_id] = session_id
                             logger.info(f"Session bind (auth): {client_id} → {session_id}")
+                        elif client_id in self.client_session_map:
+                            logger.info(f"Auth without session_id, keeping existing binding: "
+                                        f"{client_id} → {self.client_session_map[client_id]}")
+                        elif (client_id not in self.client_session_map
+                              and self.active_session_ref
+                              and self.active_session_ref.get("session_id")):
+                            sid = self.active_session_ref["session_id"]
+                            self.client_session_map[client_id] = sid
+                            logger.info(f"Session bind (fallback): {client_id} → {sid}")
                         await websocket.send(json.dumps({"type": "auth_result", "ok": True}))
                         logger.info(f"Client authenticated: {client_id}")
                     else:
@@ -308,21 +319,35 @@ class WebSocketHandler:
                     signal_name = data.get("name")
                     signal_data = data.get("data", {})
                     if signal_name and client_id:
-                        logger.info(f"Signal '{signal_name}' from {client_id}: {signal_data}")
-                        await websocket.send(json.dumps({
-                            "type": "signal_ack",
-                            "name": signal_name,
-                            "ok": True,
-                        }))
-                        # 入队列，由 SignalDispatcher 决定何时推给 Kaya
-                        sticky = data.get("sticky", False)
-                        priority = Priority.from_str(data.get("priority", "normal"))
-                        notify_once = data.get("notify_once", False)
-                        self.signal_registry.push(
-                            client_id, signal_name, signal_data,
-                            sticky=sticky, priority=priority,
-                            notify_once=notify_once,
-                        )
+                        if signal_name == "check_acp_health":
+                            from kaya_server.signal_handlers import check_acp_health_handler
+                            result = check_acp_health_handler(client_id, signal_data)
+                            session_id = self.client_session_map.get(client_id)
+                            if not session_id and self.active_session_ref:
+                                session_id = self.active_session_ref.get("session_id")
+                            if session_id:
+                                from kaya_server.acp_bridge import send_direct
+                                await send_direct(session_id, result or "HEALTH:unknown")
+                            await websocket.send(json.dumps({
+                                "type": "signal_ack",
+                                "name": signal_name,
+                                "ok": True,
+                            }))
+                        else:
+                            logger.info(f"Signal '{signal_name}' from {client_id}: {signal_data}")
+                            await websocket.send(json.dumps({
+                                "type": "signal_ack",
+                                "name": signal_name,
+                                "ok": True,
+                            }))
+                            sticky = data.get("sticky", False)
+                            priority = Priority.from_str(data.get("priority", "normal"))
+                            notify_once = data.get("notify_once", False)
+                            self.signal_registry.push(
+                                client_id, signal_name, signal_data,
+                                sticky=sticky, priority=priority,
+                                notify_once=notify_once,
+                            )
 
                 elif msg_type == "session_bind":
                     session_id = data.get("session_id", "")
@@ -350,7 +375,11 @@ class WebSocketHandler:
                     state.abort()
                 self.cm.unregister(client_id)
                 self.signal_registry.clear_client(client_id)
-                self.client_session_map.pop(client_id, None)
+                # Session binding 保留不删：WS 重连时 auth 可能没带 session_id，
+                # 旧绑定仍然有效，避免信号被永久丢弃
+                if client_id in self.client_session_map:
+                    logger.info("Client %s disconnected, session binding kept: %s",
+                                client_id, self.client_session_map[client_id])
                 if self.tool_registry:
                     self.tool_registry.clear_client(client_id)
 

@@ -145,12 +145,14 @@ class SignalDispatcher:
         min_interval: float = 5.0,
         sticky_ttl: float = 30.0,
         client_session_map: dict[str, str] | None = None,
+        active_session_ref: dict[str, str | None] | None = None,
     ):
         self.registry = registry
         self.tool_registry = tool_registry
         self.min_interval = min_interval
         self.sticky_ttl = sticky_ttl
         self.client_session_map = client_session_map or {}
+        self.active_session_ref = active_session_ref
 
         self._task: asyncio.Task | None = None
         self._last_notified: float = 0
@@ -210,6 +212,10 @@ class SignalDispatcher:
             if entry.client_id:
                 # 指定客户端 → 注入该客户端的 session
                 session_id = self.client_session_map.get(entry.client_id)
+                if not session_id and self.active_session_ref and self.active_session_ref.get("session_id"):
+                    session_id = self.active_session_ref["session_id"]
+                    self.client_session_map[entry.client_id] = session_id
+                    logger.info("SignalDispatcher: fallback bind %s → %s", entry.client_id, session_id)
                 if session_id and self._session_inject_cb:
                     try:
                         await self._session_inject_cb(session_id, msg)

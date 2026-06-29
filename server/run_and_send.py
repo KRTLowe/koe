@@ -236,6 +236,8 @@ async def main():
 
     # client_id → session_id 映射（用于信号直接注入 OpenCode serve）
     client_session_map: dict[str, str] = {}
+    # ACP 桥写入的最近活跃 session，WS handler 认证时 fallback 使用
+    active_session_ref: dict[str, str | None] = {"session_id": None}
 
     register_signal_handlers(tool_registry)
 
@@ -243,6 +245,7 @@ async def main():
         db, cm, host="0.0.0.0", port=WS_PORT,
         tool_registry=tool_registry, signal_registry=signal_registry,
         client_session_map=client_session_map,
+        active_session_ref=active_session_ref,
     )
     await ws.start()
     # 注入 session_inject 回调给 SignalDispatcher
@@ -251,7 +254,7 @@ async def main():
     print(f"WS server on ws://0.0.0.0:{WS_PORT}", flush=True)
 
     # 启动 ACP 桥接（替代 @rebornix/stdio-to-ws）
-    asyncio.create_task(start_acp_bridge(port=ACP_PORT))
+    asyncio.create_task(start_acp_bridge(port=ACP_PORT, session_ref=active_session_ref))
     print(f"ACP bridge on ws://0.0.0.0:{ACP_PORT}", flush=True)
 
     if os.path.exists(SOCKET_PATH):
