@@ -206,6 +206,33 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
 
         sse_task = asyncio.create_task(_sse_reader())
 
+        # ── Keepalive（防止客户端僵尸检测触发） ──────────
+        # 每 30s 向活跃 session 发送空 session/update，
+        # 让客户端重置 last_real_activity，避免 idle > 60s 触发健康检查。
+        async def _keepalive():
+            while True:
+                await asyncio.sleep(30)
+                for sid, clients in list(_sessions.items()):
+                    if not clients:
+                        continue
+                    ws, _ = clients[0]
+                    try:
+                        await ws.send(json.dumps({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "keepalive",
+                                    "content": {"type": "text", "text": ""},
+                                },
+                            },
+                        }))
+                    except Exception:
+                        pass
+
+        keepalive_task = asyncio.create_task(_keepalive())
+
         # ── handle_client ──
 
         async def handle_client(ws):
@@ -342,6 +369,7 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
 
         await server.wait_closed()
         sse_task.cancel()
+        keepalive_task.cancel()
         watch_task.cancel()
 
         if proc.returncode is None:
