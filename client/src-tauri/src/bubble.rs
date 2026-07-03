@@ -31,13 +31,17 @@ pub(crate) fn take_bubble_content(
 
 fn anchor_xy(app: &AppHandle) -> (f64, f64) {
     if let Some(float) = app.get_webview_window("kaya-float") {
+        let scale = float.scale_factor().unwrap_or(1.0);
         let pos = float.inner_position().ok();
         let size = float.inner_size().ok();
         let s = size.unwrap_or(PhysicalSize::new(320, 320));
-        let logical_h = s.height as f64 / float.scale_factor().unwrap_or(1.0);
+        // inner_position/size 返回物理像素，统一转为逻辑
+        let logical_x = pos.map(|p| p.x as f64).unwrap_or(0.0) / scale;
+        let logical_y = pos.map(|p| p.y as f64).unwrap_or(0.0) / scale;
+        let logical_h = s.height as f64 / scale;
         (
-            pos.map(|p| p.x as f64).unwrap_or(0.0),
-            pos.map(|p| p.y as f64).unwrap_or(0.0) + logical_h * 0.33,
+            logical_x,
+            logical_y + logical_h * 0.33,
         )
     } else {
         (0.0, 100.0)
@@ -58,8 +62,16 @@ fn reposition_all(app: &AppHandle) {
         return;
     }
 
+    // 以 kaya-float 窗口的 DPI 为准（所有气泡在其附近，应在同一显示器上）
+    let scale = app
+        .get_webview_window("kaya-float")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+
     for (label, x, y) in &positions {
         if let Some(win) = app.get_webview_window(label) {
+            let phys_x = (x * scale) as i32;
+            let phys_y = (y * scale) as i32;
             #[cfg(target_os = "windows")]
             {
                 if let Some(hwnd) = get_hwnd(&win) {
@@ -67,7 +79,7 @@ fn reposition_all(app: &AppHandle) {
                         win32::SetWindowPos(
                             hwnd,
                             win32::HWND_TOP,
-                            *x as i32, *y as i32,
+                            phys_x, phys_y,
                             0, 0,
                             win32::SWP_NOACTIVATE | win32::SWP_NOZORDER | win32::SWP_NOSIZE,
                         );
@@ -76,7 +88,7 @@ fn reposition_all(app: &AppHandle) {
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let _ = win.set_position(PhysicalPosition::new(*x as i32, *y as i32));
+                let _ = win.set_position(PhysicalPosition::new(phys_x, phys_y));
             }
         }
     }
@@ -113,6 +125,7 @@ pub(crate) fn resize_bubble(
     height: f64,
     state: tauri::State<AppState>,
 ) -> Result<(), String> {
+    // height 来自 Vue scrollHeight（逻辑像素），BubbleInfo 里存逻辑值
     {
         let mut bubbles = state.active_bubbles.lock().map_err(|e| e.to_string())?;
         if let Some(bubble) = bubbles.iter_mut().find(|bubble| bubble.label == label) {
@@ -121,6 +134,10 @@ pub(crate) fn resize_bubble(
     }
 
     if let Some(window) = app.get_webview_window(&label) {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        // 转为物理像素后设置窗口尺寸
+        let phys_w = (BUBBLE_WIDTH * scale).ceil() as i32;
+        let phys_h = (height * scale).ceil() as i32;
         #[cfg(target_os = "windows")]
         {
             if let Some(hwnd) = get_hwnd(&window) {
@@ -129,7 +146,7 @@ pub(crate) fn resize_bubble(
                         hwnd,
                         win32::HWND_TOP,
                         0, 0,
-                        BUBBLE_WIDTH as i32, height as i32,
+                        phys_w, phys_h,
                         win32::SWP_NOACTIVATE | win32::SWP_NOZORDER | win32::SWP_NOMOVE,
                     );
                 }
@@ -138,7 +155,7 @@ pub(crate) fn resize_bubble(
         #[cfg(not(target_os = "windows"))]
         {
             window
-                .set_size(PhysicalSize::new(338.0, height))
+                .set_size(PhysicalSize::new(phys_w as f64, phys_h as f64))
                 .map_err(|e| e.to_string())?;
         }
     }
