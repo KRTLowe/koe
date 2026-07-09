@@ -15,24 +15,35 @@ CWD = os.environ.get("KAYA_CWD", "/kaya/tmp_workplace/kaya-beam")
 OPCODE_DB = os.environ.get("OPCODE_DB", "/root/.local/share/opencode/opencode.db")
 
 
-# ACP 白名单 IP，逗号分隔。设了之后非白名单 IP 的连接在 WS upgrade 阶段直接拒绝。
+# ACP 白名单 IP，逗号分隔。白名单外如设了 ACP_TOKEN 可用 Bearer token 认证。
 ACP_ALLOWED_IPS = os.environ.get("ACP_ALLOWED_IPS", "").strip()
+ACP_TOKEN = os.environ.get("ACP_TOKEN", "").strip()
 
 
 def _check_acp_auth(connection, request):
-    """websockets process_request 回调：只允许白名单 IP 连接。"""
-    if not ACP_ALLOWED_IPS:
-        return None
-    allowed = {ip.strip() for ip in ACP_ALLOWED_IPS.split(",") if ip.strip()}
-    if not allowed:
-        return None
+    """websockets process_request 回调：白名单或 Bearer token 认证。"""
     host = connection.remote_address[0] if connection.remote_address else ""
-    if host in allowed:
-        return None
-    logger.warning("ACP bridge: rejected connection from %s (not in whitelist)", host)
+
+    # 白名单放行
+    if ACP_ALLOWED_IPS:
+        allowed = {ip.strip() for ip in ACP_ALLOWED_IPS.split(",") if ip.strip()}
+        if host in allowed:
+            return None
+
+    # Bearer token 认证
+    if ACP_TOKEN:
+        auth = request.headers.get("Authorization", "")
+        if auth == f"Bearer {ACP_TOKEN}":
+            return None
+        logger.warning("ACP bridge: rejected connection from %s (bad token)", host)
+    elif ACP_ALLOWED_IPS:
+        logger.warning("ACP bridge: rejected connection from %s (not in whitelist, no token configured)", host)
+    else:
+        return None  # 无白名单无 token，正常放行
+
     from websockets.datastructures import Headers
     from websockets.http11 import Response
-    return Response(403, "Forbidden", Headers([("Content-Type", "text/plain")]), b"IP not in whitelist")
+    return Response(403, "Forbidden", Headers([("Content-Type", "text/plain")]), b"Forbidden")
 
 
 def _get_session_history(session_id: str) -> list | None:
