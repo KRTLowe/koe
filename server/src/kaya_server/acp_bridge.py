@@ -15,6 +15,26 @@ CWD = os.environ.get("KAYA_CWD", "/kaya/tmp_workplace/kaya-beam")
 OPCODE_DB = os.environ.get("OPCODE_DB", "/root/.local/share/opencode/opencode.db")
 
 
+# ACP 白名单 IP，逗号分隔。设了之后非白名单 IP 的连接在 WS upgrade 阶段直接拒绝。
+ACP_ALLOWED_IPS = os.environ.get("ACP_ALLOWED_IPS", "").strip()
+
+
+def _check_acp_auth(connection, request):
+    """websockets process_request 回调：只允许白名单 IP 连接。"""
+    if not ACP_ALLOWED_IPS:
+        return None
+    allowed = {ip.strip() for ip in ACP_ALLOWED_IPS.split(",") if ip.strip()}
+    if not allowed:
+        return None
+    host = connection.remote_address[0] if connection.remote_address else ""
+    if host in allowed:
+        return None
+    logger.warning("ACP bridge: rejected connection from %s (not in whitelist)", host)
+    from websockets.datastructures import Headers
+    from websockets.http11 import Response
+    return Response(403, "Forbidden", Headers([("Content-Type", "text/plain")]), b"IP not in whitelist")
+
+
 def _get_session_history(session_id: str) -> list | None:
     """从 opencode SQLite 读取会话消息历史。
 
@@ -659,6 +679,7 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
             handle_client, "0.0.0.0", port,
             ping_interval=20, ping_timeout=10,
             max_size=10 * 1024 * 1024,
+            process_request=_check_acp_auth,
         )
         server_ref[0] = server
         logger.info("ACP bridge listening on ws://0.0.0.0:%d", port)
