@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3 as _sqlite3
 import uuid
 from urllib import request, error
 
@@ -11,9 +12,43 @@ OPENCODE_BIN = os.environ.get("OPENCODE_BIN", "/root/.opencode/bin/opencode")
 SERVE_PORT = 4097
 SERVE_BASE = f"http://127.0.0.1:{SERVE_PORT}"
 CWD = os.environ.get("KAYA_CWD", "/kaya/tmp_workplace/kaya-beam")
+OPCODE_DB = os.environ.get("OPCODE_DB", "/root/.local/share/opencode/opencode.db")
 
 
+def _get_session_history(session_id: str) -> list | None:
+    """从 opencode SQLite 读取会话消息历史。
 
+    消息内容存在 part 表（type=text），角色和时间在 message 表。
+    按时间排序将每个 text part 组装成 ACP history entry。
+    """
+    try:
+        conn = _sqlite3.connect(OPCODE_DB)
+        conn.row_factory = _sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT json_extract(m.data, '$.role') AS role,
+                   json_extract(m.data, '$.time.created')/1000 AS created_ts,
+                   json_extract(p.data, '$.text') AS text
+            FROM message m
+            JOIN part p ON p.message_id = m.id AND p.session_id = m.session_id
+            WHERE m.session_id = ?
+              AND json_extract(p.data, '$.type') = 'text'
+            ORDER BY json_extract(m.data, '$.time.created'), p.rowid
+        """, (session_id,))
+        history = []
+        for row in cursor.fetchall():
+            role = row["role"]
+            text = row["text"]
+            if role and text:
+                entry = {"role": role, "content": text}
+                ts = row["created_ts"]
+                if ts:
+                    entry["timestamp"] = int(ts)
+                history.append(entry)
+        conn.close()
+        return history if history else None
+    except Exception:
+        return None
 
 def _api(method: str, path: str, body: dict | None = None, timeout: int = 180) -> dict:
     url = f"{SERVE_BASE}{path}"
@@ -33,6 +68,13 @@ def _api(method: str, path: str, body: dict | None = None, timeout: int = 180) -
         return {}
 
 
+def create_session(title: str = "kaya-mind prompt", cwd: str | None = None) -> str | None:
+    """创建新 OpenCode serve session，返回 session_id 或 None。"""
+    cwd = cwd or CWD
+    result = _api("POST", "/session", {"title": title, "cwd": cwd}, timeout=10)
+    return result.get("id")
+
+
 async def inject_prompt(session_id: str, text: str) -> None:
     """向 OpenCode serve 直接注入信号 prompt（不经过客户端）。
 
@@ -44,6 +86,31 @@ async def inject_prompt(session_id: str, text: str) -> None:
         _api, "POST", f"/session/{session_id}/prompt_async",
         {"parts": parts}, 30,
     )
+
+
+def _format_questions(questions: list) -> str:
+    """将 question 工具的参数格式化成纯文本，用于作为普通消息发送给客户端。"""
+    lines = []
+    for q in questions or []:
+        q_text = q.get("question", "").strip()
+        header = q.get("header", "").strip()
+        if header:
+            lines.append(f"[{header}] {q_text}")
+        elif q_text:
+            lines.append(f"[问题] {q_text}")
+        else:
+            lines.append("[问题]")
+        for opt in q.get("options") or []:
+            label = opt.get("label", "").strip()
+            desc = opt.get("description", "").strip()
+            if label and desc:
+                lines.append(f"  - {label} — {desc}")
+            elif label:
+                lines.append(f"  - {label}")
+    if lines:
+        lines.append("")
+        lines.append("请在输入框中回复你的选择或答案。")
+    return "\n".join(lines)
 
 
 async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) -> None:
@@ -89,6 +156,10 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
 
         _sessions: dict[str, list] = {}
         _reasoning_parts: set[str] = set()
+        # session_id → WS client，用于 inject_prompt 等 HTTP 入口的 SSE 转发
+        _session_to_ws: dict[str, WebSocketServerProtocol] = {}
+        # session_id → question request_id，记录 pending question 用于拦截回答
+        _pending_questions: dict[str, str] = {}
 
         # ── SSE reader ──
 
@@ -151,12 +222,98 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
             props = payload.get("properties", {})
             sid = props.get("sessionID", "")
 
-            if not sid or sid not in _sessions:
+            if not sid:
+                return
+
+            # 通过 session/prompt 注册的 session 优先
+            pending = _sessions.get(sid)
+            if pending:
+                etype = payload.get("type", "")
+
+                # 跟踪 part 类型，用于区分 thinking delta 和 text delta
+                if etype == "message.part.updated":
+                    part = props.get("part", {})
+                    part_type = part.get("type", "")
+                    part_id = part.get("id", "")
+                    if part_type == "reasoning":
+                        _reasoning_parts.add(part_id)
+                    elif part_type in ("text", "step-finish"):
+                        _reasoning_parts.discard(part_id)
+
+                if etype == "question.asked":
+                    ws, _ = pending[0]
+                    request_id = props.get("id", "")
+                    questions = props.get("questions", [])
+                    if request_id:
+                        _pending_questions[sid] = request_id
+                    text = _format_questions(questions)
+                    try:
+                        await ws.send(json.dumps({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {"type": "text", "text": text},
+                                },
+                            },
+                        }))
+                        logger.info("SSE: question.asked -> text for session %s (qid=%s)", sid, request_id)
+                    except Exception:
+                        pass
+                    return
+
+                if etype == "question.replied":
+                    _pending_questions.pop(sid, None)
+                    return
+
+                if etype == "message.part.delta":
+                    delta = props.get("delta", "")
+                    if not delta or not pending:
+                        return
+                    ws, req_id = pending[0]
+                    part_id = props.get("partID", "")
+                    is_thinking = part_id in _reasoning_parts
+                    update_type = "agent_thought_chunk" if is_thinking else "agent_message_chunk"
+                    try:
+                        await ws.send(json.dumps({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": update_type,
+                                    "content": {"type": "text", "text": delta},
+                                },
+                            },
+                        }))
+                    except Exception:
+                        pending.pop(0)
+
+                elif etype == "session.idle":
+                    if not pending:
+                        return
+                    ws, req_id = pending.pop(0)
+                    if not pending:
+                        del _sessions[sid]
+                    try:
+                        await ws.send(json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"stopReason": "end_turn"},
+                        }))
+                    except Exception:
+                        pass
+                return
+
+            # 未在 _sessions 中（HTTP inject 等入口）→ 通过 _session_to_ws 转发
+            ws = _session_to_ws.get(sid)
+            if ws is None:
                 return
 
             etype = payload.get("type", "")
 
-            # 跟踪 part 类型，用于区分 thinking delta 和 text delta
             if etype == "message.part.updated":
                 part = props.get("part", {})
                 part_type = part.get("type", "")
@@ -166,11 +323,37 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
                 elif part_type in ("text", "step-finish"):
                     _reasoning_parts.discard(part_id)
 
+            if etype == "question.asked":
+                request_id = props.get("id", "")
+                questions = props.get("questions", [])
+                if request_id:
+                    _pending_questions[sid] = request_id
+                text = _format_questions(questions)
+                try:
+                    await ws.send(json.dumps({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": text},
+                            },
+                        },
+                    }))
+                    logger.info("SSE: question.asked -> text for session %s (inject, qid=%s)", sid, request_id)
+                except Exception:
+                    _session_to_ws.pop(sid, None)
+                return
+
+            if etype == "question.replied":
+                _pending_questions.pop(sid, None)
+                return
+
             if etype == "message.part.delta":
                 delta = props.get("delta", "")
-                if not delta or not _sessions.get(sid):
+                if not delta:
                     return
-                ws, req_id = _sessions[sid][0]
                 part_id = props.get("partID", "")
                 is_thinking = part_id in _reasoning_parts
                 update_type = "agent_thought_chunk" if is_thinking else "agent_message_chunk"
@@ -187,22 +370,7 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
                         },
                     }))
                 except Exception:
-                    _sessions[sid].pop(0)
-
-            elif etype == "session.idle":
-                if not _sessions.get(sid):
-                    return
-                ws, req_id = _sessions[sid].pop(0)
-                if not _sessions[sid]:
-                    del _sessions[sid]
-                try:
-                    await ws.send(json.dumps({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {"stopReason": "end_turn"},
-                    }))
-                except Exception:
-                    pass
+                    _session_to_ws.pop(sid, None)
 
         sse_task = asyncio.create_task(_sse_reader())
 
@@ -238,7 +406,6 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
         async def handle_client(ws):
             cid = uuid.uuid4().hex[:8]
             logger.info("ACP client connected: %s", cid)
-            await ws.send(json.dumps({"type": "connected", "clientId": cid}))
 
             session_id: str | None = None
 
@@ -261,11 +428,18 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
                                 "protocolVersion": 1,
                                 "agentCapabilities": {
                                     "loadSession": True,
+                                    "listSessions": True,
                                     "sessionCapabilities": {"close": {}},
                                 },
                                 "agentInfo": {"name": "kaya-bridge", "version": "1"},
                                 "serverInfo": {"name": "opencode-serve", "version": "1.17.4"},
                             },
+                        }))
+                        # P0: initialized 通知 — ACP 协议要求，Agmente 客户端等待此通知确认初始化完成
+                        await ws.send(json.dumps({
+                            "jsonrpc": "2.0",
+                            "method": "initialized",
+                            "params": {},
                         }))
                         continue
 
@@ -293,22 +467,61 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
                         }))
                         if session_ref is not None:
                             session_ref["session_id"] = session_id
+                        if session_id:
+                            _session_to_ws[session_id] = ws
                         continue
 
                     if method == "session/prompt":
-                        if not session_id:
+                        params = req.get("params", {})
+                        # 优先用请求参数中的 sessionId，支持 Agmente 直接对会话发 prompt
+                        prompt_sid = params.get("sessionId") or session_id
+                        if not prompt_sid:
                             await ws.send(json.dumps({
                                 "jsonrpc": "2.0", "id": req_id,
                                 "error": {"code": -32000, "message": "No active session"},
                             }))
                             continue
-
-                        params = req.get("params", {})
+                        session_id = prompt_sid
                         prompt_items = params.get("prompt", [])
                         parts = []
                         for item in prompt_items:
                             if item.get("type") == "text":
                                 parts.append({"type": "text", "text": item["text"]})
+
+                        # ── pending question 拦截 ──
+                        # 如果当前 session 有未回答的 question，把此 prompt 作为 answer 提交
+                        pending_q = _pending_questions.get(session_id)
+                        if pending_q:
+                            prompt_text = parts[0]["text"] if parts else ""
+                            # 按换行拆分用户输入，每行作为一个答案选项
+                            answer_options = [line.strip() for line in prompt_text.split("\n") if line.strip()]
+                            if not answer_options:
+                                answer_options = [prompt_text]
+                            logger.info(
+                                "ACP client %s: answering pending question %s for session %s (options=%d)",
+                                cid, pending_q, session_id, len(answer_options),
+                            )
+                            await asyncio.to_thread(
+                                _api, "POST", f"/question/{pending_q}/reply",
+                                {"answers": [answer_options]}, 15,
+                            )
+                            # 替换等待队列条目（用当前请求替代旧的），session.idle 时回复此请求
+                            _sessions[session_id] = [(ws, req_id)]
+                            try:
+                                await ws.send(json.dumps({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "keepalive",
+                                            "content": {"type": "text", "text": ""},
+                                        },
+                                    },
+                                }))
+                            except Exception:
+                                pass
+                            continue
 
                         # 加入等待队列
                         _sessions.setdefault(session_id, []).append((ws, req_id))
@@ -344,12 +557,71 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
                         await ws.send(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}))
                         continue
 
-                    if method == "session/load":
+                    if method == "session/list":
+                        params = req.get("params", {})
+                        try:
+                            resp = await asyncio.to_thread(_api, "GET", "/api/session", timeout=10)
+                            sessions_data = resp.get("data", []) if isinstance(resp, dict) else []
+                        except Exception:
+                            sessions_data = []
+                        sessions_list = []
+                        for s in sessions_data:
+                            sid = s.get("id", "")
+                            if not sid:
+                                continue
+                            entry = {"sessionId": sid}
+                            title = s.get("title", "")
+                            if title:
+                                entry["title"] = title
+                            loc = s.get("location", {})
+                            cwd = loc.get("directory", "") if isinstance(loc, dict) else ""
+                            if cwd:
+                                entry["cwd"] = cwd
+                            t = s.get("time", {})
+                            updated_ms = t.get("updated", 0) if isinstance(t, dict) else 0
+                            if updated_ms:
+                                entry["updatedAt"] = updated_ms
+                            sessions_list.append(entry)
+                        await ws.send(json.dumps({
+                            "jsonrpc": "2.0", "id": req_id,
+                            "result": {"sessions": sessions_list},
+                        }))
+                        continue
+
+                    if method in ("session/load", "session/resume"):
                         sid = req.get("params", {}).get("sessionId", "")
                         info = await asyncio.to_thread(_api, "GET", f"/session/{sid}", timeout=5)
                         if "error" not in info:
                             session_id = sid
-                            await ws.send(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}}))
+                            _session_to_ws[session_id] = ws
+                            # 先回复 session/load 结果
+                            result = {"sessionId": sid}
+                            history = await asyncio.to_thread(_get_session_history, sid)
+                            if history:
+                                result["history"] = history
+                            await ws.send(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}))
+                            # 然后以 session/update 通知回放历史消息，
+                            # 让 ACPSessionViewModel.applySessionUpdateEvent 将其填入 chatMessages
+                            if history:
+                                for entry in history:
+                                    role = entry.get("role", "")
+                                    content = entry.get("content", "")
+                                    if not content:
+                                        continue
+                                    kind = "user_message_chunk" if role == "user" else "agent_message_chunk"
+                                    notif = {
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sid,
+                                            "update": {
+                                                "sessionUpdate": kind,
+                                                "content": {"type": "text", "text": content},
+                                            },
+                                        },
+                                    }
+                                    await ws.send(json.dumps(notif))
+                                    await asyncio.sleep(0)  # 让事件循环有机会刷新
                             if session_ref is not None:
                                 session_ref["session_id"] = session_id
                         else:
@@ -373,6 +645,14 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
                     _sessions[sid] = [(w, r) for w, r in _sessions[sid] if w is not ws]
                     if not _sessions[sid]:
                         del _sessions[sid]
+                # 清理 session→WS 映射
+                for sid in list(_session_to_ws):
+                    if _session_to_ws.get(sid) is ws:
+                        del _session_to_ws[sid]
+                # 清理此客户端关联的 pending questions
+                for sid in list(_pending_questions):
+                    if sid not in _sessions and sid not in _session_to_ws:
+                        del _pending_questions[sid]
                 logger.info("ACP client disconnected: %s", cid)
 
         server = await websockets.serve(

@@ -86,6 +86,7 @@ def cleanup_orphans():
 
 # 模块级变量，handle_cmd 闭包访问
 signal_registry = None
+active_session_ref = None
 
 async def handle_cmd(reader, writer):
     """Unix socket 命令处理。"""
@@ -201,6 +202,19 @@ async def handle_cmd(reader, writer):
                 result = {"ok": True, "context": "\n".join(lines)}
             else:
                 result = {"ok": True, "context": None}
+        elif action == "inject_prompt":
+            text = cmd.get("text", "")
+            sid = active_session_ref.get("session_id") if active_session_ref else None
+            if not text:
+                result = {"ok": False, "error": "empty_text"}
+            elif not sid:
+                result = {"ok": False, "error": "no_active_session"}
+            else:
+                try:
+                    await inject_prompt(sid, text)
+                    result = {"ok": True}
+                except Exception as e:
+                    result = {"ok": False, "error": str(e)}
         else:
             result = {"ok": False, "error": f"Unknown action: {action}"}
 
@@ -214,7 +228,7 @@ async def handle_cmd(reader, writer):
 
 
 async def main():
-    global ws, cm, db, tool_registry
+    global ws, cm, db, tool_registry, active_session_ref
 
     logging.basicConfig(
         level=logging.INFO,
@@ -237,7 +251,7 @@ async def main():
     # client_id → session_id 映射（用于信号直接注入 OpenCode serve）
     client_session_map: dict[str, str] = {}
     # ACP 桥写入的最近活跃 session，WS handler 认证时 fallback 使用
-    active_session_ref: dict[str, str | None] = {"session_id": None}
+    active_session_ref = {"session_id": None}
 
     register_signal_handlers(tool_registry)
 
