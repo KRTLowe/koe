@@ -8,9 +8,8 @@ import uuid
 from urllib import request, error
 
 logger = logging.getLogger("acp_bridge")
-OPENCODE_BIN = os.environ.get("OPENCODE_BIN", "/root/.opencode/bin/opencode")
 SERVE_PORT = 4097
-SERVE_BASE = f"http://127.0.0.1:{SERVE_PORT}"
+SERVE_BASE = os.environ.get("OPENCODE_SERVE_URL", f"http://127.0.0.1:{SERVE_PORT}").rstrip("/")
 CWD = os.environ.get("KAYA_CWD", "/kaya/tmp_workplace/kaya-beam")
 OPCODE_DB = os.environ.get("OPCODE_DB", "/root/.local/share/opencode/opencode.db")
 
@@ -20,30 +19,22 @@ ACP_ALLOWED_IPS = os.environ.get("ACP_ALLOWED_IPS", "").strip()
 ACP_TOKEN = os.environ.get("ACP_TOKEN", "").strip()
 
 
-def _check_acp_auth(connection, request):
-    """websockets process_request 回调：白名单或 Bearer token 认证。"""
-    host = connection.remote_address[0] if connection.remote_address else ""
-
-    # 白名单放行
+def _is_acp_authorized(host: str, authorization: str) -> bool:
     if ACP_ALLOWED_IPS:
         allowed = {ip.strip() for ip in ACP_ALLOWED_IPS.split(",") if ip.strip()}
         if host in allowed:
-            return None
+            return True
 
-    # Bearer token 认证
     if ACP_TOKEN:
-        auth = request.headers.get("Authorization", "")
-        if auth == f"Bearer {ACP_TOKEN}":
-            return None
+        if authorization == f"Bearer {ACP_TOKEN}":
+            return True
         logger.warning("ACP bridge: rejected connection from %s (bad token)", host)
     elif ACP_ALLOWED_IPS:
         logger.warning("ACP bridge: rejected connection from %s (not in whitelist, no token configured)", host)
     else:
-        return None  # 无白名单无 token，正常放行
+        return True
 
-    from websockets.datastructures import Headers
-    from websockets.http11 import Response
-    return Response(403, "Forbidden", Headers([("Content-Type", "text/plain")]), b"Forbidden")
+    return False
 
 
 def _get_session_history(session_id: str) -> list | None:
@@ -149,41 +140,8 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
     import aiohttp
 
     while True:
-        logger.info("ACP bridge: spawning %s serve --port %d", OPENCODE_BIN, SERVE_PORT)
-        proc = await asyncio.create_subprocess_exec(
-            OPENCODE_BIN, "serve", "--port", str(SERVE_PORT),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-
-        for _ in range(30):
-            await asyncio.sleep(1)
-            if proc.returncode is not None:
-                break
-            try:
-                await asyncio.to_thread(_api, "GET", "/global/health", timeout=3)
-                logger.info("ACP bridge: serve ready on port %d", SERVE_PORT)
-                break
-            except Exception:
-                pass
-        else:
-            logger.error("ACP bridge: serve failed to start, restarting")
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-            await asyncio.sleep(2)
-            continue
-
+        logger.info("ACP bridge: using system-managed opencode serve on port %d", SERVE_PORT)
         server_ref = [None]
-
-        async def _watch_proc():
-            code = await proc.wait()
-            logger.warning("ACP bridge: serve exited (%d), restarting...", code)
-            await asyncio.sleep(0.5)
-            if server_ref[0]:
-                server_ref[0].close()
-
-        watch_task = asyncio.create_task(_watch_proc())
 
         _sessions: dict[str, list] = {}
         _reasoning_parts: set[str] = set()
@@ -436,6 +394,12 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
 
         async def handle_client(ws):
             cid = uuid.uuid4().hex[:8]
+            peer = ws.remote_address or ("", 0)
+            host = peer[0]
+            authorization = ws.request_headers.get("Authorization", "")
+            if not _is_acp_authorized(host, authorization):
+                await ws.close(code=1008, reason="Unauthorized")
+                return
             logger.info("ACP client connected: %s", cid)
 
             session_id: str | None = None
@@ -690,7 +654,6 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
             handle_client, "0.0.0.0", port,
             ping_interval=20, ping_timeout=10,
             max_size=10 * 1024 * 1024,
-            process_request=_check_acp_auth,
         )
         server_ref[0] = server
         logger.info("ACP bridge listening on ws://0.0.0.0:%d", port)
@@ -698,11 +661,6 @@ async def start_acp_bridge(port: int = 8765, session_ref: dict | None = None) ->
         await server.wait_closed()
         sse_task.cancel()
         keepalive_task.cancel()
-        watch_task.cancel()
-
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
 
         logger.info("ACP bridge: restarting in 2s...")
         await asyncio.sleep(2)
